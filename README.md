@@ -74,6 +74,15 @@ cp deploy/.env.prod.example deploy/.env.prod   # fill in domain, DB password, se
 docker compose -f deploy/docker-compose.prod.yml --env-file deploy/.env.prod up -d --build
 ```
 
+Registration is invite-only by default (`REGISTRATION_MODE=invite`). Create single-use codes and check who used them:
+
+```bash
+docker compose -f deploy/docker-compose.prod.yml --env-file deploy/.env.prod exec backend invite create --count 3 --note "Familie"
+docker compose -f deploy/docker-compose.prod.yml --env-file deploy/.env.prod exec backend invite list
+```
+
+Locally: `cargo run --bin invite -- create`. The FE accepts links like `https://<domain>/register?code=K7M2QX9PAB`.
+
 `GET /api/v1/health` reports whether the API can reach its database. The full VM setup guide is
 `docs/deployment.md` in the frontend repo (P1umPudding/Foodly-FE).
 

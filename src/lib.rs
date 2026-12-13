@@ -229,6 +229,7 @@ fn forwarded_headers_trusted(direct_peer: IpAddr, trusted: &[TrustedProxy]) -> b
 pub struct AppState {
     pub pool: DbPool,
     pub image_storage_path: std::path::PathBuf,
+    pub registration_mode: services::invites::RegistrationMode,
 }
 
 /// Validates the JWT from the Authorization header and inserts the

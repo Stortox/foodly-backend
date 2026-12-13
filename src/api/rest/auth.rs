@@ -18,11 +18,12 @@ use crate::{
     models::auth::{
         LoginPayload, RefreshPayload, RegisterPayload, TokenPairResponse, UserWithTokens,
     },
-    schema::{refresh_tokens, users},
+    schema::{invite_codes, refresh_tokens, users},
     services::auth::{
         create_access_token, generate_refresh_token, hash_password, hash_token, jwt_expiry_minutes,
         jwt_secret, refresh_token_expiry_days, verify_password,
     },
+    services::invites::{RegistrationMode, normalize_code},
 };
 
 pub fn public_router() -> Router<AppState> {
@@ -49,6 +50,27 @@ async fn register(
     State(state): State<AppState>,
     Json(payload): Json<RegisterPayload>,
 ) -> Result<(StatusCode, Json<UserWithTokens>), AppError> {
+    // Gate before validation, so callers without a code learn nothing about
+    // the other fields (or, via 409, about existing emails).
+    let invite_code = match state.registration_mode {
+        RegistrationMode::Closed => {
+            return Err(AppError::ForbiddenWithCode(
+                "REGISTRATION_CLOSED",
+                "registration is closed".into(),
+            ));
+        }
+        RegistrationMode::Open => None,
+        RegistrationMode::Invite => {
+            let code = payload
+                .invite_code
+                .as_deref()
+                .map(normalize_code)
+                .filter(|c| !c.is_empty())
+                .ok_or_else(invite_invalid)?;
+            Some(code)
+        }
+    };
+
     if payload.name.trim().is_empty() {
         return Err(AppError::Unprocessable("name cannot be empty".into()));
     }
@@ -79,6 +101,23 @@ async fn register(
     // was told about but can no longer authenticate with.
     let (inserted, access, refresh) = conn
         .transaction::<_, AppError, _>(async move |conn| {
+            // FOR UPDATE makes a concurrent registration with the same code
+            // wait for this transaction; it then re-checks `used_at IS NULL`
+            // against the committed row and finds nothing, so exactly one wins.
+            if let Some(code) = &invite_code {
+                let available: Option<String> = invite_codes::table
+                    .filter(invite_codes::code.eq(code))
+                    .filter(invite_codes::used_at.is_null())
+                    .select(invite_codes::code)
+                    .for_update()
+                    .first(conn)
+                    .await
+                    .optional()?;
+                if available.is_none() {
+                    return Err(invite_invalid());
+                }
+            }
+
             let inserted: (i64, String, String, Option<String>) = diesel::insert_into(users::table)
                 .values((
                     users::name.eq(name),
@@ -89,6 +128,16 @@ async fn register(
                 .returning((users::id, users::name, users::email, users::profile_picture))
                 .get_result(conn)
                 .await?;
+
+            if let Some(code) = &invite_code {
+                diesel::update(invite_codes::table.filter(invite_codes::code.eq(code)))
+                    .set((
+                        invite_codes::used_by.eq(inserted.0),
+                        invite_codes::used_at.eq(chrono::Utc::now()),
+                    ))
+                    .execute(conn)
+                    .await?;
+            }
 
             let secret = jwt_secret();
             let access = create_access_token(inserted.0, secret, jwt_expiry_minutes())?;
@@ -126,6 +175,13 @@ async fn register(
             refresh_token: refresh,
         }),
     ))
+}
+
+fn invite_invalid() -> AppError {
+    AppError::ForbiddenWithCode(
+        "INVITE_INVALID",
+        "invite code is missing, unknown or already used".into(),
+    )
 }
 
 // ─── Login ─────────────────────────────────────────────────────────────

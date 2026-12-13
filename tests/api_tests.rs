@@ -14,6 +14,7 @@ use axum::{
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::{AsyncConnection, AsyncPgConnection, SimpleAsyncConnection};
 use foodly_backend::db::DbPool;
+use foodly_backend::services::invites::{RegistrationMode, create_codes, list_codes};
 use foodly_backend::{AppState, app};
 use http_body_util::BodyExt; // for `collect`
 use serde_json::Value;
@@ -96,9 +97,14 @@ async fn test_pool() -> DbPool {
 }
 
 async fn test_state() -> AppState {
+    test_state_with_mode(RegistrationMode::Open).await
+}
+
+async fn test_state_with_mode(registration_mode: RegistrationMode) -> AppState {
     AppState {
         pool: test_pool().await,
         image_storage_path: PathBuf::from("/tmp"),
+        registration_mode,
     }
 }
 
@@ -136,6 +142,7 @@ async fn test_health_503_without_database() {
     let app = app(AppState {
         pool,
         image_storage_path: PathBuf::from("/tmp"),
+        registration_mode: RegistrationMode::Open,
     });
 
     let response = app
@@ -1677,5 +1684,132 @@ async fn test_recipe_search_rejects_too_many_access_rights() {
     assert_eq!(
         json["error"]["message"], "accessRights accepts at most 10 entries",
         "over-cap enum filter array must be rejected with a clear message"
+    );
+}
+
+// ─── Invite-only registration (REGISTRATION_MODE) ──────────────────────
+
+async fn post_register(
+    app: &axum::Router,
+    email: &str,
+    invite_code: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut payload = serde_json::json!({
+        "name": "Invitee",
+        "email": email,
+        "password": "password123",
+    });
+    if let Some(code) = invite_code {
+        payload["inviteCode"] = Value::from(code);
+    }
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/register")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn test_register_invite_mode_requires_valid_unused_code() {
+    let state = test_state_with_mode(RegistrationMode::Invite).await;
+    let code = {
+        let mut conn = state.pool.get().await.unwrap();
+        create_codes(&mut conn, 1, None).await.unwrap().remove(0)
+    };
+    let app = app(state);
+
+    let (status, body) = post_register(&app, "a@example.com", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["code"], "INVITE_INVALID");
+
+    let (status, body) = post_register(&app, "a@example.com", Some("ZZZZZZZZZZ")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["code"], "INVITE_INVALID");
+
+    // Lower case and whitespace are accepted
+    let typed = format!(" {} ", code.to_lowercase());
+    let (status, _) = post_register(&app, "a@example.com", Some(&typed)).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, body) = post_register(&app, "b@example.com", Some(&code)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["code"], "INVITE_INVALID");
+}
+
+#[tokio::test]
+async fn test_register_invite_code_concurrent_use_exactly_one_wins() {
+    let state = test_state_with_mode(RegistrationMode::Invite).await;
+    let code = {
+        let mut conn = state.pool.get().await.unwrap();
+        create_codes(&mut conn, 1, None).await.unwrap().remove(0)
+    };
+    let app = app(state);
+
+    let (first, second) = tokio::join!(
+        post_register(&app, "one@example.com", Some(&code)),
+        post_register(&app, "two@example.com", Some(&code)),
+    );
+    let mut statuses = [first.0, second.0];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::CREATED, StatusCode::FORBIDDEN]);
+}
+
+#[tokio::test]
+async fn test_register_open_ignores_code_and_closed_rejects() {
+    let open = app(test_state_with_mode(RegistrationMode::Open).await);
+    let (status, _) = post_register(&open, "open@example.com", Some("WHATEVER")).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = post_register(&open, "open2@example.com", None).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let closed = app(test_state_with_mode(RegistrationMode::Closed).await);
+    let (status, body) = post_register(&closed, "closed@example.com", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["code"], "REGISTRATION_CLOSED");
+}
+
+#[tokio::test]
+async fn test_invite_create_and_list_show_usage() {
+    let state = test_state_with_mode(RegistrationMode::Invite).await;
+    let codes = {
+        let mut conn = state.pool.get().await.unwrap();
+        create_codes(&mut conn, 3, Some("Familie")).await.unwrap()
+    };
+    assert_eq!(codes.len(), 3);
+    {
+        let mut conn = state.pool.get().await.unwrap();
+        let listed = list_codes(&mut conn).await.unwrap();
+        assert_eq!(listed.len(), 3);
+        assert!(
+            listed
+                .iter()
+                .all(|i| i.used_at.is_none() && i.used_by.is_none())
+        );
+        assert!(listed.iter().all(|i| i.note.as_deref() == Some("Familie")));
+    }
+
+    let pool = state.pool.clone();
+    let app = app(state);
+    let (status, _) = post_register(&app, "used@example.com", Some(&codes[1])).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let mut conn = pool.get().await.unwrap();
+    let listed = list_codes(&mut conn).await.unwrap();
+    let used: Vec<_> = listed.iter().filter(|i| i.used_at.is_some()).collect();
+    assert_eq!(used.len(), 1);
+    assert_eq!(used[0].code, codes[1]);
+    assert_eq!(
+        used[0].used_by,
+        Some(("Invitee".to_string(), "used@example.com".to_string()))
     );
 }

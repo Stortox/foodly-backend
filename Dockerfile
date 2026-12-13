@@ -9,7 +9,7 @@ COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src/bin \
     && echo 'fn main() {}' > src/main.rs \
     && echo '' > src/lib.rs \
-    && for b in seed; do echo 'fn main() {}' > "src/bin/$b.rs"; done \
+    && for b in seed invite; do echo 'fn main() {}' > "src/bin/$b.rs"; done \
     && cargo build --release --locked \
     && rm -rf src
 
@@ -33,7 +33,7 @@ RUN groupadd --system --gid 10001 foodly \
 # on the next container restart.
 WORKDIR /app
 COPY resources/mock ./resources/mock
-COPY --from=build /src/target/release/foodly-backend /src/target/release/seed /usr/local/bin/
+COPY --from=build /src/target/release/foodly-backend /src/target/release/seed /src/target/release/invite /usr/local/bin/
 
 USER foodly
 ENV SERVER_ADDRESS=0.0.0.0 \

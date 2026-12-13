@@ -88,14 +88,24 @@ database connection with `SELECT 1` (3 s timeout).
 
 ### `POST /api/v1/auth/register`
 
-Create a new user account.
+Create a new user account. Who may register depends on `REGISTRATION_MODE`:
+
+| Mode | Behaviour |
+|------|-----------|
+| `invite` (default) | `inviteCode` required; it must exist and be unused. On success the code is marked used in the same transaction as the account is created (of two concurrent registrations with one code exactly one succeeds). |
+| `open` | Anyone; `inviteCode` is ignored. |
+| `closed` | Always `403 REGISTRATION_CLOSED`. |
+
+Codes are 10 characters from `A-Z2-9` without `I`/`O`, single use, created with the `invite` binary
+(`invite create [--count N] [--note TEXT]`, `invite list`). The server trims and upper-cases the code.
 
 **Request:**
 ```json
 {
   "name": "Kolja",
   "email": "kolja@example.com",
-  "password": "password123"
+  "password": "password123",
+  "inviteCode": "K7M2QX9PAB"
 }
 ```
 
@@ -114,6 +124,8 @@ Create a new user account.
 ```
 
 **Errors:**
+- `403 Forbidden` with `code: "INVITE_INVALID"` — `invite` mode and the code is missing, unknown or already used.
+- `403 Forbidden` with `code: "REGISTRATION_CLOSED"` — `closed` mode.
 - `409 Conflict` — email already registered.
 - `422 Unprocessable` — validation failure (missing fields, weak password, etc.).
 
@@ -1084,6 +1096,7 @@ server → client (event):    { type: string, payload?: unknown }   // no id
 | `PASSWORD_PEPPER`       | *(auto-generated)*           | Argon2id pepper. Generated on first boot if not set.                        |
 | `JWT_EXPIRY_MINUTES`    | `15`                        | Access-token lifetime in minutes. Refresh tokens rotate on use.             |
 | `REFRESH_TOKEN_EXPIRY_DAYS` | `30`                    | Refresh-token lifetime in days.                                            |
+| `REGISTRATION_MODE`     | `invite`                    | `invite` \| `open` \| `closed` — see `POST /auth/register`. Unknown value aborts startup. |
 | `RATE_LIMIT_MODE`       | `direct`                    | `direct` \| `proxy` \| `disabled` — see below.                              |
 | `RATE_LIMIT_PER_SECOND` | `12`                        | Replenish interval in seconds per rate-limit slot (u32).                     |
 | `RATE_LIMIT_BURST_SIZE` | `5`                         | Maximum burst of requests before throttling (u32).                           |
