@@ -1746,7 +1746,9 @@ async fn test_register_invite_mode_requires_valid_unused_code() {
     assert_eq!(body["error"]["code"], "INVITE_INVALID");
 }
 
-#[tokio::test]
+// Multi-threaded and spawned, so both requests (argon2 hash included) really
+// run in parallel and their transactions overlap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_register_invite_code_concurrent_use_exactly_one_wins() {
     let state = test_state_with_mode(RegistrationMode::Invite).await;
     let code = {
@@ -1755,11 +1757,14 @@ async fn test_register_invite_code_concurrent_use_exactly_one_wins() {
     };
     let app = app(state);
 
-    let (first, second) = tokio::join!(
-        post_register(&app, "one@example.com", Some(&code)),
-        post_register(&app, "two@example.com", Some(&code)),
-    );
-    let mut statuses = [first.0, second.0];
+    let spawn_register = |email: &'static str| {
+        let app = app.clone();
+        let code = code.clone();
+        tokio::spawn(async move { post_register(&app, email, Some(&code)).await.0 })
+    };
+    let first = spawn_register("one@example.com");
+    let second = spawn_register("two@example.com");
+    let mut statuses = [first.await.unwrap(), second.await.unwrap()];
     statuses.sort();
     assert_eq!(statuses, [StatusCode::CREATED, StatusCode::FORBIDDEN]);
 }

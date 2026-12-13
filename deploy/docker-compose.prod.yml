@@ -18,7 +18,9 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      # Over TCP: during first-time init the temporary server listens only on the
+      # unix socket, so a socket check would report healthy too early.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -93,7 +95,6 @@ services:
       RESTIC_PASSWORD: ${RESTIC_PASSWORD:-}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
-      BACKUP_NOTIFY_URL: ${BACKUP_NOTIFY_URL:-}
     volumes:
       - images:/data/images:ro
       - ./.env.prod:/backup/env/.env.prod:ro
@@ -106,6 +107,9 @@ networks:
     ipam:
       config:
         - subnet: 172.30.0.0/24
+          # Dynamic addresses stay in the upper half, so no one-shot container
+          # (backup, restore) can take Caddy's fixed 172.30.0.10.
+          ip_range: 172.30.0.128/25
 
 volumes:
   postgres_data:

@@ -4,4 +4,5 @@ target
 .env
 **/.env
 deploy/.env.prod
+deploy/restore
 storage

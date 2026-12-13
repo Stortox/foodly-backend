@@ -95,32 +95,35 @@ impl KeyExtractor for SecureClientIpKeyExtractor {
                 Ok(ci.0.ip())
             }
             RateLimitMode::Proxy => {
-                // Get the direct peer IP first — forwarded headers are only
-                // trusted when the peer is a configured reverse proxy
-                let ci = req
-                    .extensions()
-                    .get::<axum::extract::ConnectInfo<SocketAddr>>()
-                    .ok_or(GovernorError::UnableToExtractKey)?;
-                let peer_ip = ci.0.ip();
-
-                if forwarded_headers_trusted(peer_ip, &trusted_proxies()) {
-                    // Rightmost XFF (appended by our own trusted proxy) first
-                    if let Ok(ip) = client_ip::rightmost_x_forwarded_for(req.headers()) {
-                        return Ok(ip);
-                    }
-                    // Then X-Real-IP (set by nginx and similar proxies)
-                    if let Some(ip) = x_real_ip(req.headers()) {
-                        return Ok(ip);
-                    }
-                }
-                // Fall back to the direct peer when headers are untrusted
-                Ok(peer_ip)
+                proxy_client_ip(req, &trusted_proxies()).ok_or(GovernorError::UnableToExtractKey)
             }
             RateLimitMode::Disabled => {
                 unreachable!("disabled mode never constructs an extractor")
             }
         }
     }
+}
+
+/// `Proxy`-mode key: forwarded headers count only when the direct peer is one
+/// of `trusted`; otherwise the peer itself is the client. `None` without
+/// connection info.
+fn proxy_client_ip<T>(req: &Request<T>, trusted: &[TrustedProxy]) -> Option<IpAddr> {
+    let ci = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()?;
+    let peer_ip = ci.0.ip();
+
+    if forwarded_headers_trusted(peer_ip, trusted) {
+        // Rightmost XFF (appended by our own trusted proxy) first
+        if let Ok(ip) = client_ip::rightmost_x_forwarded_for(req.headers()) {
+            return Some(ip);
+        }
+        // Then X-Real-IP (set by nginx and similar proxies)
+        if let Some(ip) = x_real_ip(req.headers()) {
+            return Some(ip);
+        }
+    }
+    Some(peer_ip)
 }
 
 /// Extract the client IP from the `X-Real-IP` header (set by nginx and
@@ -434,24 +437,19 @@ mod tests {
     /// compose network and is the only trusted proxy.
     #[test]
     fn test_proxy_mode_uses_client_ip_behind_trusted_proxy() {
-        // SAFETY: no other test reads or writes TRUSTED_PROXIES.
-        unsafe { std::env::set_var("TRUSTED_PROXIES", "172.30.0.10") };
-        let extractor = SecureClientIpKeyExtractor {
-            mode: RateLimitMode::Proxy,
-        };
+        let caddy = [TrustedProxy::parse("172.30.0.10").unwrap()];
         let client: IpAddr = "203.0.113.7".parse().unwrap();
 
         // Caddy appends the real client; a spoofed leftmost entry is ignored
         let via_caddy = request_from("172.30.0.10:41000", Some("6.6.6.6, 203.0.113.7"));
-        assert_eq!(extractor.extract(&via_caddy).unwrap(), client);
+        assert_eq!(proxy_client_ip(&via_caddy, &caddy).unwrap(), client);
 
         // A peer that is not the proxy cannot pick its bucket via headers
         let direct = request_from("198.51.100.9:5000", Some("203.0.113.7"));
         assert_eq!(
-            extractor.extract(&direct).unwrap(),
+            proxy_client_ip(&direct, &caddy).unwrap(),
             "198.51.100.9".parse::<IpAddr>().unwrap()
         );
-        unsafe { std::env::remove_var("TRUSTED_PROXIES") };
     }
 
     #[test]

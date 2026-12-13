@@ -50,8 +50,9 @@ async fn register(
     State(state): State<AppState>,
     Json(payload): Json<RegisterPayload>,
 ) -> Result<(StatusCode, Json<UserWithTokens>), AppError> {
-    // Gate before validation, so callers without a code learn nothing about
-    // the other fields (or, via 409, about existing emails).
+    // The code is checked before anything else, so a caller without a valid
+    // code learns nothing about the other fields or (via 409) existing emails,
+    // and cannot make us spend an argon2 hash.
     let invite_code = match state.registration_mode {
         RegistrationMode::Closed => {
             return Err(AppError::ForbiddenWithCode(
@@ -67,6 +68,19 @@ async fn register(
                 .map(normalize_code)
                 .filter(|c| !c.is_empty())
                 .ok_or_else(invite_invalid)?;
+            // Cheap pre-check without a lock; the claim in the transaction below
+            // is what actually decides.
+            let mut conn = state.pool.get().await?;
+            let usable: bool = diesel::select(diesel::dsl::exists(
+                invite_codes::table
+                    .filter(invite_codes::code.eq(&code))
+                    .filter(invite_codes::used_at.is_null()),
+            ))
+            .get_result(&mut conn)
+            .await?;
+            if !usable {
+                return Err(invite_invalid());
+            }
             Some(code)
         }
     };
@@ -101,19 +115,22 @@ async fn register(
     // was told about but can no longer authenticate with.
     let (inserted, access, refresh) = conn
         .transaction::<_, AppError, _>(async move |conn| {
-            // FOR UPDATE makes a concurrent registration with the same code
-            // wait for this transaction; it then re-checks `used_at IS NULL`
-            // against the committed row and finds nothing, so exactly one wins.
+            // Claimed with one conditional UPDATE: a concurrent registration
+            // with the same code blocks on the row lock, re-checks
+            // `used_at IS NULL` after this transaction commits, updates 0 rows
+            // and gets 403, so exactly one wins. Claiming before the user
+            // insert keeps a 409 (email taken) from leaking to invalid codes;
+            // a rollback (e.g. that 409) releases the code again.
             if let Some(code) = &invite_code {
-                let available: Option<String> = invite_codes::table
-                    .filter(invite_codes::code.eq(code))
-                    .filter(invite_codes::used_at.is_null())
-                    .select(invite_codes::code)
-                    .for_update()
-                    .first(conn)
-                    .await
-                    .optional()?;
-                if available.is_none() {
+                let claimed = diesel::update(
+                    invite_codes::table
+                        .filter(invite_codes::code.eq(code))
+                        .filter(invite_codes::used_at.is_null()),
+                )
+                .set(invite_codes::used_at.eq(chrono::Utc::now()))
+                .execute(conn)
+                .await?;
+                if claimed != 1 {
                     return Err(invite_invalid());
                 }
             }
@@ -131,10 +148,7 @@ async fn register(
 
             if let Some(code) = &invite_code {
                 diesel::update(invite_codes::table.filter(invite_codes::code.eq(code)))
-                    .set((
-                        invite_codes::used_by.eq(inserted.0),
-                        invite_codes::used_at.eq(chrono::Utc::now()),
-                    ))
+                    .set(invite_codes::used_by.eq(inserted.0))
                     .execute(conn)
                     .await?;
             }

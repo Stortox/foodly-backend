@@ -7,8 +7,9 @@ Every night a systemd timer on the VM runs the `backup` compose service:
 3. `restic forget --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune`.
 
 The restic repository lives in Cloudflare R2 (S3-compatible, 10 GB free) and is encrypted with `RESTIC_PASSWORD`.
-A failed run exits non-zero (visible in `journalctl`) and, if `BACKUP_NOTIFY_URL` is set, POSTs a message there
-(e.g. an [ntfy](https://ntfy.sh) topic).
+A failed run exits non-zero (visible in `journalctl`). If `BACKUP_NOTIFY_URL` is set, `foodly-backup-notify.service`
+(`OnFailure=`) POSTs the last log lines there (e.g. an [ntfy](https://ntfy.sh) topic) — also when the run fails before
+the backup script starts (image build, Postgres, Docker daemon).
 
 > **Keep `RESTIC_PASSWORD` outside the VM too** (password manager of both owners). Without it the backup cannot be
 > decrypted, and if the VM is gone, `.env.prod` with the password is only inside the backup.
@@ -37,13 +38,15 @@ alias dc='docker compose -f docker-compose.prod.yml --env-file .env.prod'
    ```bash
    dc --profile backup run --rm --build --entrypoint restic backup init
    ```
-5. **Install the timer** (`foodly-backup.service` assumes the repo is cloned to `/home/ubuntu/foodly-backend` and
-   runs as `ubuntu`; adjust `User=`/`WorkingDirectory=` otherwise):
+5. **Install the timer** (the units assume the repo is cloned to `/home/ubuntu/foodly-backend` and the backup runs as
+   `ubuntu`, who must be in the `docker` group; adjust `User=`/`WorkingDirectory=` in both services otherwise):
    ```bash
-   sudo cp systemd/foodly-backup.service systemd/foodly-backup.timer /etc/systemd/system/
+   sudo cp systemd/foodly-backup.service systemd/foodly-backup-notify.service systemd/foodly-backup.timer \
+     /etc/systemd/system/
    sudo systemctl daemon-reload
    sudo systemctl enable --now foodly-backup.timer
    systemctl list-timers foodly-backup.timer      # next run: 03:30 plus up to 20 min random delay
+   sudo systemctl start foodly-backup-notify.service   # optional: test notification
    ```
    `Persistent=true` catches up a missed run after the VM was off.
 
@@ -71,14 +74,16 @@ Inside a snapshot the files are stored under the paths of the backup container:
    export RESTIC_PASSWORD=… AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=…
    docker run --rm -e RESTIC_REPOSITORY -e RESTIC_PASSWORD -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY \
      -v "$PWD/restore:/restore" restic/restic restore latest --target /restore
-   cp restore/backup/env/.env.prod .env.prod
+   sudo cp restore/backup/env/.env.prod .env.prod && sudo chown "$USER": .env.prod && chmod 600 .env.prod
    ```
+   The restored files belong to root (the restic container runs as root), hence `sudo`. `restore/` is gitignored.
    Adjust `API_DOMAIN` in `.env.prod` if the domain changes.
-3. Start only Postgres (empty volume) and load the dump:
+3. Start only Postgres (empty volume), wait until it is healthy (first-time init takes a moment), then load the dump.
+   `--single-transaction --exit-on-error` makes a broken restore fail loudly instead of leaving half the data:
    ```bash
-   dc up -d postgres
-   dc exec -T postgres sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner' \
-     < restore/backup/dump/foodly.dump
+   dc up -d --wait postgres
+   sudo cat restore/backup/dump/foodly.dump | dc exec -T postgres sh -c \
+     'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner --single-transaction --exit-on-error'
    ```
 4. Copy the images into the (empty) `images` volume:
    ```bash
@@ -91,7 +96,7 @@ Inside a snapshot the files are stored under the paths of the backup container:
    curl https://<api-domain>/api/v1/health        # {"status":"ok"}
    ```
    Log in with an existing account in the app, open a recipe with a picture.
-6. Delete `restore/` (it contains `.env.prod` in plain text): `rm -rf restore`.
+6. Delete `restore/` (it contains `.env.prod` in plain text and belongs to root): `sudo rm -rf restore`.
 
 Then point DNS (`api.<domain>`) at the new machine and reinstall the timer (setup step 5).
 
@@ -105,7 +110,7 @@ second stack on the VM would collide):
    `API_DOMAIN=localhost`.
 2. `curl -k https://localhost/api/v1/health` returns 200, a known user can log in, a recipe and a picture
    (`GET /api/v1/images/<hash>`) load.
-3. Clean up on that machine: `dc down -v` and `rm -rf restore` (**never run `down -v` on the production VM**).
+3. Clean up on that machine: `dc down -v` and `sudo rm -rf restore` (**never run `down -v` on the production VM**).
 
 ### Probe without R2
 

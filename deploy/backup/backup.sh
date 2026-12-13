@@ -3,13 +3,10 @@
 # Runs inside the `backup` compose service; see deploy/BACKUP.md.
 set -eu
 
+# The notification (BACKUP_NOTIFY_URL) is sent by foodly-backup-notify.service on the
+# host, which also catches failures before this script runs; here we only log and exit.
 fail() {
     echo "backup failed: $*" >&2
-    if [ -n "${BACKUP_NOTIFY_URL:-}" ]; then
-        curl -fsS -m 10 -X POST -H "Title: Foodly backup failed" \
-            -d "Foodly backup failed: $*" "$BACKUP_NOTIFY_URL" >/dev/null 2>&1 \
-            || echo "could not reach BACKUP_NOTIFY_URL" >&2
-    fi
     exit 1
 }
 
