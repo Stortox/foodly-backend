@@ -83,6 +83,8 @@ docker compose -f deploy/docker-compose.prod.yml --env-file deploy/.env.prod exe
 
 Locally: `cargo run --bin invite -- create`. The FE accepts links like `https://<domain>/register?code=K7M2QX9PAB`.
 
+Nightly encrypted backups to Cloudflare R2 and the restore procedure: [`deploy/BACKUP.md`](deploy/BACKUP.md).
+
 `GET /api/v1/health` reports whether the API can reach its database. The full VM setup guide is
 `docs/deployment.md` in the frontend repo (P1umPudding/Foodly-FE).
 

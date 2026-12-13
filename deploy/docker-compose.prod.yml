@@ -75,6 +75,32 @@ services:
       foodly:
         ipv4_address: 172.30.0.10
 
+  # One-shot job, never started by `up`. Triggered nightly by the systemd timer in
+  # deploy/systemd/ (see deploy/BACKUP.md):
+  #   docker compose -f docker-compose.prod.yml --env-file .env.prod --profile backup run --rm backup
+  backup:
+    profiles: ["backup"]
+    build:
+      context: ./backup
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      RESTIC_REPOSITORY: ${RESTIC_REPOSITORY:-}
+      RESTIC_PASSWORD: ${RESTIC_PASSWORD:-}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      BACKUP_NOTIFY_URL: ${BACKUP_NOTIFY_URL:-}
+    volumes:
+      - images:/data/images:ro
+      - ./.env.prod:/backup/env/.env.prod:ro
+      - restic_cache:/root/.cache/restic
+    networks:
+      - foodly
+
 networks:
   foodly:
     ipam:
@@ -86,3 +112,4 @@ volumes:
   images:
   caddy_data:
   caddy_config:
+  restic_cache:
