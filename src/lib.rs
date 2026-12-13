@@ -335,6 +335,7 @@ pub fn app(state: AppState) -> Router {
     );
 
     Router::new()
+        .nest("/api/v1", api::rest::health::router())
         .nest("/api/v1/auth", public.merge(protected_auth))
         .nest("/api/v1/images", images)
         .nest("/api/v1", rest)
@@ -414,6 +415,42 @@ mod tests {
         assert_eq!(env_u32(VAR, 12), 7);
         unsafe { std::env::remove_var(VAR) };
         assert_eq!(env_u32(VAR, 12), 12);
+    }
+
+    fn request_from(peer: &str, xff: Option<&str>) -> Request<()> {
+        let mut builder = Request::builder().uri("/api/v1/auth/login");
+        if let Some(xff) = xff {
+            builder = builder.header("x-forwarded-for", xff);
+        }
+        let mut req = builder.body(()).unwrap();
+        req.extensions_mut().insert(axum::extract::ConnectInfo(
+            peer.parse::<SocketAddr>().unwrap(),
+        ));
+        req
+    }
+
+    /// Mirrors the production compose setup: Caddy has a fixed address in the
+    /// compose network and is the only trusted proxy.
+    #[test]
+    fn test_proxy_mode_uses_client_ip_behind_trusted_proxy() {
+        // SAFETY: no other test reads or writes TRUSTED_PROXIES.
+        unsafe { std::env::set_var("TRUSTED_PROXIES", "172.30.0.10") };
+        let extractor = SecureClientIpKeyExtractor {
+            mode: RateLimitMode::Proxy,
+        };
+        let client: IpAddr = "203.0.113.7".parse().unwrap();
+
+        // Caddy appends the real client; a spoofed leftmost entry is ignored
+        let via_caddy = request_from("172.30.0.10:41000", Some("6.6.6.6, 203.0.113.7"));
+        assert_eq!(extractor.extract(&via_caddy).unwrap(), client);
+
+        // A peer that is not the proxy cannot pick its bucket via headers
+        let direct = request_from("198.51.100.9:5000", Some("203.0.113.7"));
+        assert_eq!(
+            extractor.extract(&direct).unwrap(),
+            "198.51.100.9".parse::<IpAddr>().unwrap()
+        );
+        unsafe { std::env::remove_var("TRUSTED_PROXIES") };
     }
 
     #[test]

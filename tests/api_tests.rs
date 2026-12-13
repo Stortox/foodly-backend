@@ -103,6 +103,58 @@ async fn test_state() -> AppState {
 }
 
 #[tokio::test]
+async fn test_health_ok_with_database() {
+    let app = app(test_state().await);
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["status"], "ok");
+}
+
+#[tokio::test]
+async fn test_health_503_without_database() {
+    // Run the shared env setup (rate limit off, secrets) without needing the pool.
+    let _ = test_pool().await;
+    // Port 1 on loopback is closed, so every connection attempt is refused.
+    let config = AsyncDieselConnectionManager::<AsyncPgConnection>::new(
+        "postgres://postgres:password@127.0.0.1:1/foodly",
+    );
+    let pool = diesel_async::pooled_connection::deadpool::Pool::builder(config)
+        .build()
+        .unwrap();
+    let app = app(AppState {
+        pool,
+        image_storage_path: PathBuf::from("/tmp"),
+    });
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["status"], "db_unavailable");
+}
+
+#[tokio::test]
 async fn test_unauthorized_access() {
     let app = app(test_state().await);
 

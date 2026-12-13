@@ -65,6 +65,18 @@ To get a local development environment running with mock data, follow these step
    cargo run
    ```
 
+## Production
+
+The production stack (Caddy with HTTPS for `api.<domain>`, backend, Postgres) lives in [`deploy/`](deploy/):
+
+```bash
+cp deploy/.env.prod.example deploy/.env.prod   # fill in domain, DB password, secrets
+docker compose -f deploy/docker-compose.prod.yml --env-file deploy/.env.prod up -d --build
+```
+
+`GET /api/v1/health` reports whether the API can reach its database. The full VM setup guide is
+`docs/deployment.md` in the frontend repo (P1umPudding/Foodly-FE).
+
 ## License
 
 See the [LICENSE](LICENSE) file for more information.

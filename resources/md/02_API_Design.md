@@ -4,7 +4,7 @@ The API is a versioned REST API (`/api/v1/...`). WebSockets will be integrated i
 a future phase for real-time live editing.
 
 All endpoints require a valid JWT in the `Authorization: Bearer <token>` header,
-except the public ones (`/auth/register`, `/auth/login`, `/auth/refresh`, and
+except the public ones (`/health`, `/auth/register`, `/auth/login`, `/auth/refresh`, and
 `GET /images/:hash`). Responses use standard HTTP status codes and a consistent
 JSON error envelope.
 
@@ -68,6 +68,19 @@ Standard status codes used: `400` (validation), `401` (unauthenticated), `403` (
 
 All timestamps are ISO 8601 UTC strings using the `+00:00` offset form
 (`"2026-01-15T14:30:00+00:00"`).
+
+---
+
+## Health
+
+### `GET /api/v1/health`
+
+Unauthenticated, not rate limited. Used by the Docker healthcheck and for monitoring. Checks one pooled
+database connection with `SELECT 1` (3 s timeout).
+
+**Response `200 OK`:** `{ "status": "ok" }`
+
+**Response `503 Service Unavailable`:** `{ "status": "db_unavailable" }` — the database is unreachable.
 
 ---
 
@@ -1103,7 +1116,9 @@ An unknown value fails fast at startup rather than silently choosing a topology.
 **Production must serve the API over HTTPS.** JWTs (access + refresh tokens) are
 bearer credentials; over plain HTTP anyone on the path can replay them.
 
-Recommended setup: TLS terminates at nginx, which proxies to the app on
+The shipped production stack (`deploy/`) terminates TLS in Caddy and runs the backend with
+`RATE_LIMIT_MODE=proxy` and `TRUSTED_PROXIES` set to Caddy's fixed compose address. Alternative
+setup: TLS terminates at nginx, which proxies to the app on
 `127.0.0.1`/localhost:
 
 ```nginx
@@ -1154,6 +1169,7 @@ CORS_ALLOWED_ORIGINS=https://app.example.com
 
 | Method   | Path                                  | Auth | Description                                      |
 |----------|---------------------------------------|------|--------------------------------------------------|
+| `GET`    | `/api/v1/health`                      | no   | Health check (DB reachable)                      |
 | `POST`   | `/api/v1/auth/register`               | no   | Create account                                   |
 | `POST`   | `/api/v1/auth/login`                  | no   | Login, get tokens                                |
 | `POST`   | `/api/v1/auth/refresh`               | no   | Refresh access token                             |
