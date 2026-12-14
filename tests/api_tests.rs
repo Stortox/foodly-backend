@@ -4219,3 +4219,56 @@ async fn test_profile_picture_shared_with_other_user_is_kept() {
     assert!(image_file_exists(&state, &hash), "B still uses it");
     assert_eq!(image_status(&app, &hash).await, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn test_old_profile_picture_kept_when_in_gallery_or_uploaded_by_others() {
+    let state = test_state().await;
+    let app = app(state.clone());
+    let (token_a, _) = register_test_user(&app, "A", "pp499g1@example.com", "Password123!").await;
+    let (token_b, _) = register_test_user(&app, "B", "pp499g2@example.com", "Password123!").await;
+
+    let gallery = test_png(b"499 picture also in a recipe gallery");
+    let gallery_id = upload_image_id(&app, &token_a, &gallery).await;
+    let (status, _) = send_recipe_with_images(&app, &token_a, None, None, &[gallery_id]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        put_profile_picture(&app, &token_a, gallery.clone()).await,
+        StatusCode::OK
+    );
+
+    let co_uploaded = test_png(b"499 picture B uploaded as well");
+    assert_eq!(
+        put_profile_picture(&app, &token_a, co_uploaded.clone()).await,
+        StatusCode::OK
+    );
+    assert!(
+        image_file_exists(&state, &sha256_hex(&gallery)),
+        "gallery image kept"
+    );
+    upload_image_id(&app, &token_b, &co_uploaded).await;
+
+    assert_eq!(
+        put_profile_picture(&app, &token_a, test_png(b"499 A final picture")).await,
+        StatusCode::OK
+    );
+    let hash = sha256_hex(&co_uploaded);
+    assert!(image_file_exists(&state, &hash), "B uploaded it too");
+    assert_eq!(image_status(&app, &hash).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_profile_picture_swap_works_at_quota() {
+    let mut state = test_state().await;
+    state.upload_quota_bytes = 100;
+    let app = app(state);
+    let (token, _) = register_test_user(&app, "U", "swap499@example.com", "Password123!").await;
+    assert_eq!(
+        put_profile_picture(&app, &token, test_png(&[b'a'; 80])).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        put_profile_picture(&app, &token, test_png(&[b'b'; 80])).await,
+        StatusCode::OK,
+        "the old picture's bytes are freed by the swap"
+    );
+}

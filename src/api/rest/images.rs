@@ -226,7 +226,7 @@ async fn check_quota(
             StatusCode::PAYLOAD_TOO_LARGE,
             "QUOTA_EXCEEDED",
             format!(
-                "Storage quota of {} MB exceeded; delete images to free space",
+                "Storage quota of {} MiB exceeded; delete images to free space",
                 quota / (1024 * 1024)
             ),
         ));

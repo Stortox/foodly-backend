@@ -281,7 +281,8 @@ deserialization rather than silently keeping the old value.
 Upload or replace the user's profile picture. Body is the raw image binary (`Content-Type: image/jpeg`, `image/png`, or `image/webp`). Only JPEG, PNG and WEBP are accepted, detected from the magic bytes (the request header is ignored); SVG, HTML and anything else is `422`.
 
 The upload is also registered in the `images` table (`owner_id` = the user), so the picture is retrievable through `GET /api/v1/images/:hash` as well.
-It counts against the storage quota and is rate limited like `POST /images`. The previous picture (image row and file)
+It counts against the storage quota (the bytes of a previous picture that will be deleted count as free, so a swap
+works at the quota) and is rate limited like `POST /images`. The previous picture (image row and file)
 is deleted unless it is still in use: another user's profile picture, a recipe image, or an image someone else owns or
 uploaded too.
 
