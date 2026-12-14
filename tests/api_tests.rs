@@ -3576,6 +3576,39 @@ mod sharing_groups {
             .map(|r| r["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, vec!["Alle", "Annas", "Gemischt"]);
+        // `total` counts with the group filter, across pages: 5 recipes visible to
+        // the owner (4 own + Anna's), 3 of them shared with the whole group.
+        assert_eq!(json["total"], 3);
+        let (_, all_visible) = send(
+            &app,
+            &owner,
+            "POST",
+            "/api/v1/recipes/search?limit=1",
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(all_visible["total"], 5);
+        let (status, paged) = send(
+            &app,
+            &owner,
+            "POST",
+            "/api/v1/recipes/search?limit=1&page=2",
+            Some(serde_json::json!({ "filters": { "group": g } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(paged["total"], 3);
+        assert_eq!(paged["data"].as_array().unwrap().len(), 1);
+        // Combined with another filter, `total` follows both.
+        let (_, owned) = send(
+            &app,
+            &owner,
+            "POST",
+            "/api/v1/recipes/search",
+            Some(serde_json::json!({ "filters": { "group": g, "accessRights": ["owner"] } })),
+        )
+        .await;
+        assert_eq!(owned["total"], 2);
 
         let (status, _) = search(&app, &stranger, serde_json::json!({ "group": g })).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
