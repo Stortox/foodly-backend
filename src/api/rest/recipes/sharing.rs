@@ -69,7 +69,7 @@ async fn set_members(
             let owner_id: i64 = recipes::table
                 .filter(recipes::id.eq(r_id))
                 .select(recipes::owner_id)
-                .for_update()
+                .for_no_key_update()
                 .first(conn)
                 .await
                 .optional()?

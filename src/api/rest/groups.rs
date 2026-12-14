@@ -108,7 +108,7 @@ async fn owned_group(conn: &mut AsyncPgConnection, g_id: i64, u_id: i64) -> Resu
     groups::table
         .filter(groups::id.eq(g_id))
         .select(groups::id)
-        .for_update()
+        .for_no_key_update()
         .first::<i64>(conn)
         .await?;
     Ok(())
@@ -257,12 +257,14 @@ async fn update_group(
     Path(g_id): Path<i64>,
     Json(payload): Json<UpdateGroup>,
 ) -> Result<Json<Group>, AppError> {
-    let name = payload.name.as_deref().map(normalize_name).transpose()?;
     let mut conn = state.pool.get().await?;
 
     let group = conn
         .transaction::<_, AppError, _>(async move |conn| {
+            // Permission first: members get 403 and strangers 404 even for an
+            // invalid body.
             owned_group(conn, g_id, u_id).await?;
+            let name = payload.name.as_deref().map(normalize_name).transpose()?;
             if let Some(name) = name {
                 diesel::update(groups::table.filter(groups::id.eq(g_id)))
                     .set(groups::name.eq(name))
