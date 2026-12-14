@@ -3825,3 +3825,34 @@ async fn test_recipe_copy_keeps_source_images() {
     assert_eq!(copy["mainImage"]["id"], img);
     assert_eq!(copy["images"][0]["id"], img);
 }
+
+#[tokio::test]
+async fn test_recipe_may_use_own_profile_picture_bytes() {
+    let app = app(test_state().await);
+    let (token_a, _) = register_test_user(&app, "A", "img496p1@example.com", "Password123!").await;
+    let (token_b, _) = register_test_user(&app, "B", "img496p2@example.com", "Password123!").await;
+    let bytes = test_png(b"496 photo that B also uses as profile picture");
+    let id = upload_image_id(&app, &token_a, &bytes).await;
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/users/me/profile-picture")
+                .header(header::AUTHORIZATION, format!("Bearer {token_b}"))
+                .header(header::CONTENT_TYPE, "image/png")
+                .body(Body::from(bytes))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let (status, _) = send_recipe_with_images(&app, &token_b, None, Some(id), &[]).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "B uploaded the bytes as profile picture"
+    );
+}

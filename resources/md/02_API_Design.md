@@ -581,7 +581,8 @@ Create a new recipe. The authenticated user becomes the `owner`.
 
 > A recipe may only reference images the caller owns or has uploaded (re-uploading identical bytes
 > counts), plus — on `PUT` — images already attached to this recipe, so an editor keeps the owner's photos.
-> `POST /recipes/:id/copy` may reuse the source recipe's images. Anything else, including unknown ids, is
+> `POST /recipes/:id/copy` may reuse the source recipe's images (the copy keeps referencing them, so their owner
+> cannot delete them while the copy exists). Anything else, including unknown ids, is
 > `422` with a message naming the field (`mainImage: …` / `images[2]: …`).
 
 **Response `200 OK`:** *(full recipe object, same shape as `GET /recipes/:id`)*
