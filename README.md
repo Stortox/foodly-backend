@@ -71,7 +71,7 @@ The production stack (Caddy with HTTPS for `api.<domain>`, backend, Postgres) li
 
 ```bash
 cp deploy/.env.prod.example deploy/.env.prod   # fill in domain, DB password, secrets
-docker compose -f deploy/docker-compose.prod.yml --env-file deploy/.env.prod up -d --build
+FOODLY_COMMIT=$(git rev-parse HEAD) docker compose -f deploy/docker-compose.prod.yml --env-file deploy/.env.prod up -d --build
 ```
 
 Registration is invite-only by default (`REGISTRATION_MODE=invite`). Create single-use codes and check who used them:
@@ -94,7 +94,8 @@ The branch `production` is what runs on the VM. **Release = merge a PR `main` â†
 systemd timer runs [`deploy/auto-update.sh`](deploy/auto-update.sh): if `origin/production` moved, it checks it out,
 builds the backend with that commit, restarts the stack and waits until `/api/v1/health` reports the new commit. A
 failed build leaves the old container running and is retried on the next run; there is no automatic rollback.
-Setup on the VM (units assume the repo at `/home/ubuntu/foodly-backend`, user `ubuntu`):
+Setup on the VM, once the `production` branch exists (units assume the repo at `/home/ubuntu/foodly-backend`, user
+`ubuntu`; run the script as `ubuntu`, never with sudo, or later runs can't write its files):
 
 ```bash
 sudo cp deploy/systemd/foodly-update.service deploy/systemd/foodly-update.timer /etc/systemd/system/
@@ -103,7 +104,13 @@ journalctl -u foodly-update -n 50   # log of the last runs
 ```
 
 `DRY_RUN=1 deploy/auto-update.sh` only fetches and prints what it would do. The deployed SHA is kept in
-`deploy/.deployed-commit` (not in git); delete it to force a redeploy.
+`deploy/.deployed-commit` (not in git); delete it to force a redeploy. The first run always rebuilds once.
+
+- The clone stays on a detached `production` commit. It refuses to deploy while tracked files have local edits.
+- A manual rebuild needs `FOODLY_COMMIT=$(git rev-parse HEAD)` (see the compose command above), otherwise
+  `/api/v1/health` shows `unknown` until the next release.
+- `up -d` doesn't restart Caddy for a changed `deploy/Caddyfile`; run
+  `docker compose -f deploy/docker-compose.prod.yml --env-file deploy/.env.prod restart caddy` after such a release.
 
 ## License
 
