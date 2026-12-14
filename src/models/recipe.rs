@@ -21,7 +21,6 @@ pub struct SetRating {
 
 /// Nutrition values per serving, stored as JSONB on the recipe.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Nutrition {
     pub kcal: f64,
     pub fat: f64,

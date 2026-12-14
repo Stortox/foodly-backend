@@ -79,7 +79,7 @@ pub struct PaginationQuery {
 pub struct PaginatedResponse<T> {
     pub data: Vec<T>,
     pub cursor: Option<String>,
-    /// Number of matches across all pages; only the recipe search sets it.
+    /// Number of matches across all pages; only the recipe list/search sets it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total: Option<i64>,
 }
@@ -728,7 +728,8 @@ async fn fetch_recipes(
             }
             "rating" => {
                 // No COALESCE: unrated recipes have a NULL average and NULLS
-                // LAST keeps them at the end in both directions.
+                // LAST keeps them at the end in both directions. (`AVG` is numeric;
+                // the declared SQL type is irrelevant inside ORDER BY.)
                 let dir = if desc { "DESC" } else { "ASC" };
                 q = q.then_order_by(diesel::dsl::sql::<diesel::sql_types::Double>(&format!(
                     "(SELECT AVG(rating) FROM user_ratings WHERE recipe_id = recipes.id) {dir} NULLS LAST"

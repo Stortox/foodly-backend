@@ -554,7 +554,7 @@ Create a new recipe. The authenticated user becomes the `owner`.
 ```
 
 > `nutrition` is optional: `{ "kcal", "fat", "carbs", "protein", "sugar"?, "fiber"?, "salt"? }` or `null`. All values
-> are numbers `>= 0`, otherwise `422`; unknown keys are rejected. On create a missing field means none.
+> are numbers `>= 0`, otherwise `422`; unknown keys are dropped. On create a missing field means none.
 
 > Note: In the create/update request, `ingredient` is just the `IngredientId` (a number) or `null`. The server expands it to `{ id, name }` in responses.
 

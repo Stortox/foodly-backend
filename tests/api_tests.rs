@@ -2158,6 +2158,34 @@ mod search_ratings_nutrition {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = send(
+            &app,
+            "DELETE",
+            "/api/v1/recipes/999999/ratings/me",
+            &owner,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Access is checked before the value: 404 / 403 win over 422.
+        let (status, _) = send(
+            &app,
+            "PUT",
+            "/api/v1/recipes/999999/ratings/me",
+            &owner,
+            Some(serde_json::json!({ "rating": 0 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = send(
+            &app,
+            "PUT",
+            &uri,
+            &stranger,
+            Some(serde_json::json!({ "rating": 0 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -2308,6 +2336,21 @@ mod search_ratings_nutrition {
         assert_eq!(created["nutrition"], nutrition);
         let id = created["id"].as_i64().unwrap();
         let uri = format!("/api/v1/recipes/{id}");
+
+        let (status, plain) = send(
+            &app,
+            "POST",
+            "/api/v1/recipes",
+            &token,
+            Some(body(serde_json::json!({}))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            plain["nutrition"],
+            Value::Null,
+            "POST without nutrition means none"
+        );
 
         let (status, kept) =
             send(&app, "PUT", &uri, &token, Some(body(serde_json::json!({})))).await;
