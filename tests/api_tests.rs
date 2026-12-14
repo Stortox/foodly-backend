@@ -3193,7 +3193,30 @@ mod sharing_groups {
         assert_eq!(bob_view["myAccessSince"], since);
         assert_eq!(ids(&bob_view["editors"]), vec![bob_id]);
 
-        // Setting viewers without Carol drops her, Bob stays editor.
+        // Re-sending the same list keeps Bob's date; a newcomer gets a fresh one.
+        let (dave, dave_id) = user(&app, "Dave").await;
+        let (status, body) = share(&app, &owner, recipe, "editors", &[bob_id, dave_id]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ids(&body["editors"]), vec![bob_id, dave_id]);
+        assert_eq!(
+            get_recipe_json(&app, &bob, recipe).await["myAccessSince"],
+            since
+        );
+        let dave_since = get_recipe_json(&app, &dave, recipe).await["myAccessSince"].clone();
+        assert!(dave_since.is_string());
+        assert_ne!(dave_since, since);
+
+        // Demoting Dave back to viewer keeps his date too.
+        let (status, body) = share(&app, &owner, recipe, "viewers", &[carol_id, dave_id]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ids(&body["editors"]), vec![bob_id]);
+        assert_eq!(ids(&body["viewers"]), vec![carol_id, dave_id]);
+        assert_eq!(
+            get_recipe_json(&app, &dave, recipe).await["myAccessSince"],
+            dave_since
+        );
+
+        // Setting viewers without Carol and Dave drops them, Bob stays editor.
         let (status, body) = share(&app, &owner, recipe, "viewers", &[]).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(ids(&body["editors"]), vec![bob_id]);
@@ -3369,6 +3392,30 @@ mod sharing_groups {
         assert_eq!(status, StatusCode::FORBIDDEN);
         let (status, _) = send(&app, &stranger, "PUT", &uri, rename).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = send(&app, &stranger, "DELETE", &uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Permission beats validation: an invalid body still gets 403/404.
+        let bad = Some(serde_json::json!({ "name": "" }));
+        let (status, _) = send(&app, &member, "PUT", &uri, bad.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send(&app, &stranger, "PUT", &uri, bad.clone()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // The owner's invalid updates are rejected and change nothing.
+        let many: Vec<i64> = (1_000..1_051).collect();
+        for body in [
+            serde_json::json!({ "name": "" }),
+            serde_json::json!({ "name": "y".repeat(61) }),
+            serde_json::json!({ "members": [owner_id] }),
+            serde_json::json!({ "members": [999_999] }),
+            serde_json::json!({ "members": many }),
+        ] {
+            let (status, _) = send(&app, &owner, "PUT", &uri, Some(body)).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        let (_, body) = send(&app, &owner, "GET", &uri, None).await;
+        assert_eq!(body["name"], "Familie");
+        assert_eq!(ids(&body["members"]), vec![member_id]);
 
         // Owner renames, then swaps the members (name stays).
         let (status, body) = send(
@@ -3508,6 +3555,27 @@ mod sharing_groups {
         let mut own = vec![all, mixed];
         own.sort_unstable();
         assert_eq!(found(data), own);
+
+        // Combined with a sort: the order follows the sort field.
+        let (status, json) = send(
+            &app,
+            &owner,
+            "POST",
+            "/api/v1/recipes/search",
+            Some(serde_json::json!({
+                "filters": { "group": g },
+                "sort": { "field": "name", "order": "asc" }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let names: Vec<&str> = json["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["Alle", "Annas", "Gemischt"]);
 
         let (status, _) = search(&app, &stranger, serde_json::json!({ "group": g })).await;
         assert_eq!(status, StatusCode::NOT_FOUND);

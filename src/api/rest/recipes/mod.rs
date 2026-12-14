@@ -462,16 +462,18 @@ fn visibility_guard(u_id: i64) -> Cond<'static> {
 /// owner, editor or viewer: no person of the group may lack access.
 fn group_access_guard(g_id: i64) -> Cond<'static> {
     Box::new(
-        diesel::dsl::sql::<Bool>(
-            "NOT EXISTS (SELECT 1 FROM (SELECT owner_id AS uid FROM groups WHERE id = ",
-        )
-        .bind::<diesel::sql_types::BigInt, _>(g_id)
+        // The EXISTS keeps a group deleted after the 404 check from turning
+        // the NOT EXISTS (over an empty person list) into "no filter".
+        diesel::dsl::sql::<Bool>("(EXISTS (SELECT 1 FROM groups WHERE id = ")
+            .bind::<diesel::sql_types::BigInt, _>(g_id)
+            .sql(") AND NOT EXISTS (SELECT 1 FROM (SELECT owner_id AS uid FROM groups WHERE id = ")
+            .bind::<diesel::sql_types::BigInt, _>(g_id)
         .sql(" UNION SELECT user_id FROM group_members WHERE group_id = ")
         .bind::<diesel::sql_types::BigInt, _>(g_id)
         .sql(
             ") AS p WHERE recipes.owner_id <> p.uid \
              AND NOT EXISTS (SELECT 1 FROM recipe_editors e WHERE e.recipe_id = recipes.id AND e.user_id = p.uid) \
-             AND NOT EXISTS (SELECT 1 FROM recipe_viewers v WHERE v.recipe_id = recipes.id AND v.user_id = p.uid))",
+             AND NOT EXISTS (SELECT 1 FROM recipe_viewers v WHERE v.recipe_id = recipes.id AND v.user_id = p.uid)))",
         ),
     )
 }
