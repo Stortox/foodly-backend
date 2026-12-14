@@ -191,14 +191,23 @@ Exchange a valid refresh token for a new access/refresh token pair.
 }
 ```
 
+Every login/register starts a **token family**; each refresh marks the presented token as used and
+issues its successor in the same family. A family lives at most **90 days** from the login (no
+token is issued beyond that), after which a new login is required. Used tokens stay stored until
+the family expires so that a replay can be recognised: if a used token comes back **more than 10 s**
+after it was used, the whole family is revoked (also its newest token) and the call gets `401`.
+Within 10 s (two tabs refreshing at once) the replay only gets `401`.
+
 **Errors:**
-- `401 Unauthorized` — refresh token expired or revoked.
+- `401 Unauthorized` — refresh token unknown, expired, already used, or its family revoked or older
+  than 90 days.
 
 ---
 
 ### `POST /api/v1/auth/logout`
 
-Revoke a refresh token. Requires authentication (Bearer access token).
+Revoke a refresh token and its whole family (the session it belongs to; a used token of the family
+works too). Requires authentication (Bearer access token).
 
 **Request:**
 ```json
