@@ -31,6 +31,9 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
+      args:
+        # Shown in GET /api/v1/health; deploy/auto-update.sh sets it to the deployed SHA.
+        FOODLY_COMMIT: ${FOODLY_COMMIT:-unknown}
     restart: unless-stopped
     depends_on:
       postgres:

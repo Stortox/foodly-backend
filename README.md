@@ -85,8 +85,25 @@ Locally: `cargo run --bin invite -- create`. The FE accepts links like `https://
 
 Nightly encrypted backups to Cloudflare R2 and the restore procedure: [`deploy/BACKUP.md`](deploy/BACKUP.md).
 
-`GET /api/v1/health` reports whether the API can reach its database. The full VM setup guide is
-`docs/deployment.md` in the frontend repo (P1umPudding/Foodly-FE).
+`GET /api/v1/health` reports whether the API can reach its database and which commit is running (`commit`). The full
+VM setup guide is `docs/deployment.md` in the frontend repo (P1umPudding/Foodly-FE).
+
+### Releases: the `production` branch
+
+The branch `production` is what runs on the VM. **Release = merge a PR `main` → `production`.** Every 5 minutes a
+systemd timer runs [`deploy/auto-update.sh`](deploy/auto-update.sh): if `origin/production` moved, it checks it out,
+builds the backend with that commit, restarts the stack and waits until `/api/v1/health` reports the new commit. A
+failed build leaves the old container running and is retried on the next run; there is no automatic rollback.
+Setup on the VM (units assume the repo at `/home/ubuntu/foodly-backend`, user `ubuntu`):
+
+```bash
+sudo cp deploy/systemd/foodly-update.service deploy/systemd/foodly-update.timer /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now foodly-update.timer
+journalctl -u foodly-update -n 50   # log of the last runs
+```
+
+`DRY_RUN=1 deploy/auto-update.sh` only fetches and prints what it would do. The deployed SHA is kept in
+`deploy/.deployed-commit` (not in git); delete it to force a redeploy.
 
 ## License
 
