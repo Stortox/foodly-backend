@@ -238,7 +238,6 @@ enum Release {
 /// only use it while holding the hash's lock, to keep the lock order.
 async fn classify_old_picture(
     conn: &mut AsyncPgConnection,
-    storage_dir: &std::path::Path,
     hash: &str,
     user_id: i64,
     lock_row: bool,
