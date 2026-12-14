@@ -1137,7 +1137,7 @@ Content-Security-Policy: sandbox; default-src 'none'
 - `404 Not Found` — tag has no icon.
 
 > Icons are global, so there is no upload endpoint: the operator sets them with the `tag-icon` CLI (see README).
-> `PUT /tags/:id/icon` answers `405`.
+> `PUT /tags/:id/icon` answers `405` (`401` without a token).
 
 ---
 

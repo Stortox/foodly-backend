@@ -72,7 +72,8 @@ fn main() -> anyhow::Result<()> {
 
     let icon = match &command {
         Command::Set { source, .. } => {
-            let bytes = read_source(source)?;
+            let bytes =
+                read_source(source).map_err(|e| anyhow::anyhow!("cannot read {source:?}: {e}"))?;
             if let Err(msg) = check_svg(&bytes) {
                 eprintln!("{msg}");
                 std::process::exit(2);

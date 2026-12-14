@@ -191,7 +191,9 @@ async fn get_image(
         .and_then(|h| h.to_str().ok())
         == Some(&etag_value)
     {
-        return Ok(StatusCode::NOT_MODIFIED.into_response());
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        insert_no_script_headers(response.headers_mut());
+        return Ok(response);
     }
 
     let bytes = storage::read_image(&state.image_storage_path, &image.1)

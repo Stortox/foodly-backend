@@ -3929,6 +3929,50 @@ async fn test_image_response_has_no_script_headers() {
     assert_no_script_headers(response.headers());
 }
 
+/// PNG magic followed by HTML passes the magic-byte check by design; it is
+/// served as `image/png` with nosniff and a sandbox, so it never runs as HTML.
+#[tokio::test]
+async fn test_png_prefixed_html_is_served_as_inert_png() {
+    let app = app(test_state().await);
+    let (token, _) = register_test_user(&app, "U", "poly497@example.com", "Password123!").await;
+    let hash = upload_test_image(
+        &app,
+        &token,
+        &test_png(b"<html><script>alert(document.cookie)</script></html>"),
+    )
+    .await;
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/images/{hash}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/png"
+    );
+    assert_no_script_headers(response.headers());
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/images/{hash}"))
+                .header(header::IF_NONE_MATCH, format!("\"{hash}\""))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+    assert_no_script_headers(response.headers());
+}
+
 #[tokio::test]
 async fn test_tag_icon_cannot_be_uploaded_and_is_served_sandboxed() {
     let state = test_state().await;
