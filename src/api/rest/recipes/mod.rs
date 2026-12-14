@@ -3,6 +3,7 @@
 //! Provides handlers for listing, creating, reading, updating, deleting,
 //! and copying recipes using PostgreSQL via `diesel-async`.
 mod helpers;
+mod sharing;
 
 use crate::models::recipe::{
     CreateRecipe, ImageRef, Order, Recipe, RecipeAccessRights, RecipeFilters, RecipePreview,
@@ -12,7 +13,7 @@ use crate::{AppState, error::AppError};
 use axum::{
     Extension, Json, Router,
     extract::{Path, Query, State},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use diesel::prelude::*;
 use diesel::result::OptionalExtension;
@@ -58,6 +59,8 @@ pub fn router() -> Router<AppState> {
             get(get_recipe).put(update_recipe).delete(delete_recipe),
         )
         .route("/{id}/copy", post(copy_recipe))
+        .route("/{id}/editors", put(sharing::set_editors))
+        .route("/{id}/viewers", put(sharing::set_viewers))
 }
 
 /// Hard ceiling for the `page` query parameter. `offset = (page - 1) * limit`
@@ -365,6 +368,24 @@ fn visibility_guard(u_id: i64) -> Cond<'static> {
     )
 }
 
+/// Recipes that every person of group `g_id` (owner and members) can see as
+/// owner, editor or viewer: no person of the group may lack access.
+fn group_access_guard(g_id: i64) -> Cond<'static> {
+    Box::new(
+        diesel::dsl::sql::<Bool>(
+            "NOT EXISTS (SELECT 1 FROM (SELECT owner_id AS uid FROM groups WHERE id = ",
+        )
+        .bind::<diesel::sql_types::BigInt, _>(g_id)
+        .sql(" UNION SELECT user_id FROM group_members WHERE group_id = ")
+        .bind::<diesel::sql_types::BigInt, _>(g_id)
+        .sql(
+            ") AS p WHERE recipes.owner_id <> p.uid \
+             AND NOT EXISTS (SELECT 1 FROM recipe_editors e WHERE e.recipe_id = recipes.id AND e.user_id = p.uid) \
+             AND NOT EXISTS (SELECT 1 FROM recipe_viewers v WHERE v.recipe_id = recipes.id AND v.user_id = p.uid))",
+        ),
+    )
+}
+
 fn nonempty<T>(opt: &Option<Vec<T>>) -> Option<&Vec<T>> {
     opt.as_ref().filter(|v| !v.is_empty())
 }
@@ -476,6 +497,11 @@ async fn fetch_recipes(
     q = q.filter(visibility_guard(u_id));
 
     if let Some(f) = &query.filters {
+        if let Some(g_id) = f.group {
+            crate::api::rest::groups::visible_group(&mut conn, g_id, u_id).await?;
+            q = q.filter(group_access_guard(g_id));
+        }
+
         let has_access = nonempty(&f.access_rights).is_some();
         let has_shares = nonempty(&f.share_states).is_some();
 
