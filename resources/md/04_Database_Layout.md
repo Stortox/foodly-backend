@@ -128,7 +128,8 @@ CREATE TABLE recipes (
     notes            TEXT[]      NOT NULL DEFAULT '{}',
     main_image_id    BIGINT      REFERENCES images(id) ON DELETE SET NULL,
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    nutrition        JSONB                                 -- per serving, NULL = none (009)
 );
 
 CREATE INDEX idx_recipes_owner ON recipes(owner_id);
