@@ -30,7 +30,7 @@ List endpoints that can grow unbounded (like recipes) use **offset-based paginat
 | Parameter | Type             | Default | Description                                                        |
 |-----------|------------------|---------|--------------------------------------------------------------------|
 | `page`    | `integer`        | `1`     | The page number to fetch (1-indexed). Server clamps to `1..=10000`. |
-| `limit`   | `integer`        | `20`    | Max items per page (server caps at 100).                           |
+| `limit`   | `integer`        | `20`    | Max items per page. Server clamps to `1..=100`.                    |
 
 Values outside those ranges are clamped rather than rejected, so an
 out-of-range page yields an empty list instead of an error. Because the offset
@@ -81,9 +81,12 @@ All timestamps are ISO 8601 UTC strings using the `+00:00` offset form
 Unauthenticated, not rate limited. Used by the Docker healthcheck and for monitoring. Checks one pooled
 database connection with `SELECT 1` (3 s timeout).
 
-**Response `200 OK`:** `{ "status": "ok" }`
+**Response `200 OK`:** `{ "status": "ok", "commit": "<sha>" }`
 
-**Response `503 Service Unavailable`:** `{ "status": "db_unavailable" }` — the database is unreachable.
+**Response `503 Service Unavailable`:** `{ "status": "db_unavailable", "commit": "<sha>" }` — the database is unreachable.
+
+`commit` is the full git SHA the image was built from (Docker build arg `FOODLY_COMMIT`, set by
+`deploy/auto-update.sh`), or `unknown` when none was given (e.g. `cargo run`, a plain `docker build`).
 
 ---
 
@@ -134,7 +137,8 @@ the same transaction. It can be renamed or deleted like any other category and i
 - `403 Forbidden` with `code: "INVITE_INVALID"` — `invite` mode and the code is missing, unknown or already used.
 - `403 Forbidden` with `code: "REGISTRATION_CLOSED"` — `closed` mode.
 - `409 Conflict` — email already registered.
-- `422 Unprocessable` — validation failure (missing fields, weak password, etc.).
+- `422 Unprocessable` — validation failure (missing fields, weak password, name longer than 60 characters,
+  invalid email or longer than 254 characters, etc.).
 
 ---
 
@@ -188,14 +192,23 @@ Exchange a valid refresh token for a new access/refresh token pair.
 }
 ```
 
+Every login/register starts a **token family**; each refresh marks the presented token as used and
+issues its successor in the same family. A family lives at most **90 days** from the login (no
+token is issued beyond that), after which a new login is required. Used tokens stay stored until
+the family expires so that a replay can be recognised: if a used token comes back **more than 10 s**
+after it was used, the whole family is revoked (also its newest token) and the call gets `401`.
+Within 10 s (two tabs refreshing at once) the replay only gets `401`.
+
 **Errors:**
-- `401 Unauthorized` — refresh token expired or revoked.
+- `401 Unauthorized` — refresh token unknown, expired, already used, or its family revoked or older
+  than 90 days.
 
 ---
 
 ### `POST /api/v1/auth/logout`
 
-Revoke a refresh token. Requires authentication (Bearer access token).
+Revoke a refresh token and its whole family (the session it belongs to; a used token of the family
+works too). Requires authentication (Bearer access token).
 
 **Request:**
 ```json
@@ -241,14 +254,30 @@ Update the authenticated user's profile fields. Only provided fields are updated
 **Request:**
 ```json
 {
-  "name": "Kolja M."
+  "name": "Kolja M.",
+  "email": "kolja.m@example.com",
+  "currentPassword": "password123",
+  "refreshToken": "dGhpcyBpcyBhIHJlZnJlc2g..."
 }
 ```
+
+Name and email are trimmed. `name`: 1–60 characters. `email`: at most 254 characters and of the
+form `local@domain.tld`.
+
+**Changing the email** (any textual change of the stored value) requires `currentPassword`. On
+success every refresh token of the user is revoked except the session (token family) of
+`refreshToken`, the caller's own current token, if sent; without it all sessions end. `currentPassword` and `refreshToken` are ignored when the
+email stays the same.
+
+`PATCH` and `PUT /users/me` together are rate limited per user (burst 5, then one every 30 s;
+`429 TOO_MANY_REQUESTS`), so the password check cannot be used to guess passwords.
 
 **Response `200 OK`:** *(returns the full updated user object, same shape as `GET /users/me`)*
 
 **Errors:**
-- `422 Unprocessable` — name empty, etc.
+- `403 PASSWORD_REQUIRED` — email changes but `currentPassword` is missing.
+- `403 PASSWORD_INVALID` — `currentPassword` is wrong.
+- `422 Unprocessable` — name empty or longer than 60 characters, email invalid or too long.
 
 ---
 
@@ -262,22 +291,32 @@ deserialization rather than silently keeping the old value.
 ```json
 {
   "name": "Kolja M.",
-  "email": "kolja@example.com"
+  "email": "kolja@example.com",
+  "currentPassword": "password123",
+  "refreshToken": "dGhpcyBpcyBhIHJlZnJlc2g..."
 }
 ```
+
+Same rules as `PATCH`: `currentPassword` is required only if `email` differs from the stored one,
+and then other sessions are revoked.
 
 **Response `200 OK`:** *(returns the full updated user object, same shape as `GET /users/me`)*
 
 **Errors:**
-- `422 Unprocessable` — `name` or `email` empty.
+- `403 PASSWORD_REQUIRED` / `403 PASSWORD_INVALID` — see `PATCH`.
+- `422 Unprocessable` — `name` or `email` empty, too long or (email) invalid.
 
 ---
 
 ### `PUT /api/v1/users/me/profile-picture`
 
-Upload or replace the user's profile picture. Body is the raw image binary (`Content-Type: image/jpeg`, `image/png`, or `image/webp`).
+Upload or replace the user's profile picture. Body is the raw image binary (`Content-Type: image/jpeg`, `image/png`, or `image/webp`). Only JPEG, PNG and WEBP are accepted, detected from the magic bytes (the request header is ignored); SVG, HTML and anything else is `422`.
 
 The upload is also registered in the `images` table (`owner_id` = the user), so the picture is retrievable through `GET /api/v1/images/:hash` as well.
+It counts against the storage quota (the bytes of a previous picture that will be deleted count as free, so a swap
+works at the quota) and is rate limited like `POST /images`. The previous picture (image row and file)
+is deleted unless it is still in use: another user's profile picture, a recipe image, or an image someone else owns or
+uploaded too.
 
 **Response `200 OK`:**
 ```json
@@ -286,13 +325,30 @@ The upload is also registered in the `images` table (`owner_id` = the user), so 
 }
 ```
 
+**Errors:**
+- `413 QUOTA_EXCEEDED` — storage quota exceeded (see `POST /images`).
+- `422 Unprocessable Entity` — empty body, or unsupported format.
+- `429 TOO_MANY_REQUESTS` — upload rate limit.
+
 ---
 
 ### `DELETE /api/v1/users/me/profile-picture`
 
-Remove the user's profile picture.
+Remove the user's profile picture. The image is deleted under the same rules as when it is replaced.
 
 **Response `204 No Content`**
+
+---
+
+### `GET /api/v1/users/me/units`
+
+All distinct, non-blank ingredient `unit` values from recipes the caller **owns** (shared recipes do not count),
+trimmed and sorted case-insensitively. Case is kept; only exact duplicates are removed.
+
+**Response `200 OK`:**
+```json
+{ "data": ["EL", "g", "Prise"] }
+```
 
 ---
 
@@ -394,7 +450,8 @@ Search and list recipes accessible to the authenticated user (owned + shared as 
     "ingredients": [5],
     "maxWorkTime": 30,
     "accessRights": ["owner", "editor", "viewer"],
-    "shareStates": ["private", "shared", "collaborative"]
+    "shareStates": ["private", "shared", "collaborative"],
+    "group": 4
   },
   "sort": {
     "field": "rating", // "name", "workTime" | "work_time", "totalTime" | "total_time", "rating", "accessSince", "createdAt" | "created_at", "updatedAt" | "updated_at"
@@ -402,7 +459,7 @@ Search and list recipes accessible to the authenticated user (owned + shared as 
   }
 }
 ```
-*(All fields are optional. Filters use strict AND logic where arrays are provided. The ID/string filter arrays (`categories`, `tags`, `ingredients`) accept at most **100** entries; the enum filter arrays (`accessRights`, `shareStates`) accept at most **10** entries (duplicates are deduped and there are only three variants each). Requests exceeding a cap are rejected with `422 Unprocessable` (`"categories accepts at most 100 entries"`, `"accessRights accepts at most 10 entries"`, etc.). Sort fields are case-sensitive; the snake_case spellings `work_time`, `total_time`, `created_at` and `updated_at` are accepted as aliases of `workTime`, `totalTime`, `createdAt` and `updatedAt`. Every sort ends with `id ASC` as tie-breaker, so paging never repeats or skips a recipe. `rating` sorts by the average of all ratings; recipes without a rating come last in **both** directions.)*
+*(All fields are optional. Filters use strict AND logic where arrays are provided. The ID/string filter arrays (`categories`, `tags`, `ingredients`) accept at most **100** entries; the enum filter arrays (`accessRights`, `shareStates`) accept at most **10** entries (duplicates are deduped and there are only three variants each). Requests exceeding a cap are rejected with `422 Unprocessable` (`"categories accepts at most 100 entries"`, `"accessRights accepts at most 10 entries"`, etc.). `group` (a group id) keeps only recipes that **every person of the group** — its owner and all members — can access as owner, editor, or viewer ("recipes of the group", see [Groups](#groups)); it combines with all other filters and sorts, and `total` counts with it. A group the requesting user cannot see (neither owner nor member, or unknown) is rejected with `404 Not Found`. Sort fields are case-sensitive; the snake_case spellings `work_time`, `total_time`, `created_at` and `updated_at` are accepted as aliases of `workTime`, `totalTime`, `createdAt` and `updatedAt`. Every sort ends with `id ASC` as tie-breaker, so paging never repeats or skips a recipe. `rating` sorts by the average of all ratings; recipes without a rating come last in **both** directions.)*
 
 **Response `200 OK`:**
 ```json
@@ -441,6 +498,7 @@ Search and list recipes accessible to the authenticated user (owned + shared as 
 - `400 Bad Request` — malformed query string (`page` / `limit` not integers), or a request body that is not valid JSON syntax. Both are rejected by the axum extractors before the handler runs.
 - `415 Unsupported Media Type` — a body was sent without `Content-Type: application/json`.
 - `401 Unauthorized` — missing/invalid access token.
+- `404 Not Found` — `filters.group` names a group the user is neither owner nor member of.
 - `422 Unprocessable` — a filter array exceeds its cap (see above), a body field has the wrong type, or `sort.field` is not a known field. The sort error message lists the accepted spellings and repeats the rejected value, e.g. `sort.field must be one of name, workTime, work_time, totalTime, total_time, rating, accessSince, createdAt, created_at, updatedAt, updated_at (got "worktime")`. Unknown sort fields are rejected rather than silently falling back to ordering by id.
 
 ---
@@ -562,10 +620,22 @@ Create a new recipe. The authenticated user becomes the `owner`.
 > as image ids (or `null` / `[]`), while responses return full `ImageRef` objects
 > `{ id, hash, name }` (`mainImage` is `null` when unset).
 
+> A recipe may only reference images the caller owns or has uploaded (re-uploading identical bytes
+> counts), plus — on `PUT` — images already attached to this recipe, so an editor keeps the owner's photos.
+> `POST /recipes/:id/copy` may reuse the source recipe's images (the copy keeps referencing them, so their owner
+> cannot delete them while the copy exists). Anything else, including unknown ids, is
+> `422` with a message naming the field (`mainImage: …` / `images[2]: …`).
+
 **Response `200 OK`:** *(full recipe object, same shape as `GET /recipes/:id`)*
 
 **Errors:**
-- `422 Unprocessable` — validation failure (empty name, etc.).
+- `422 Unprocessable` — validation failure (empty name, image the caller may not use, etc.).
+
+> **Field limits** (create and update, `422` with a message naming the field): `name` at most 200
+> characters; `source`, `time`, `sizeText`, every `notes` entry, section `name`, every step and every
+> ingredient `text`/`amount`/`amountPrefix`/`unit` at most 10 000 characters; at most 100 steps and
+> 200 ingredients summed across all sections; at most 100 sections, 100 notes and 100 tags of at most
+> 200 characters each.
 
 ---
 
@@ -581,7 +651,8 @@ stored value stays, `null` clears it.)*
 **Errors:**
 - `403 Forbidden` — user is viewer or has no access.
 - `404 Not Found` — recipe does not exist.
-- `422 Unprocessable` — validation failure (empty name, negative `nutrition` value, etc.).
+- `422 Unprocessable` — validation failure (empty name, negative `nutrition` value, an image the caller may not
+  use — see `POST /recipes`, etc.).
 
 ---
 
@@ -609,7 +680,9 @@ Create a personal copy of a recipe. The authenticated user becomes the owner of 
 
 ## Recipe Sharing
 
-Managing who can view/edit a recipe. Only the `owner` may change permissions.
+Managing who can view/edit a recipe. Only the `owner` may change permissions (editors cannot share).
+
+Both endpoints replace **one** list and return **both** lists, because the two lists exclude each other: a user put into one list is removed from the other. A user who switches roles keeps their access date (`added_at`, exposed as `myAccessSince`); a user who stays in a list keeps theirs; a newly added user gets the current time. Duplicate ids are collapsed. Sharing does **not** change the recipe's `updatedAt`.
 
 ### `PUT /api/v1/recipes/:id/editors`
 
@@ -622,21 +695,24 @@ Set the editor list for a recipe (replaces the current list).
 }
 ```
 
-**Response `200 OK`:**
+**Response `200 OK`:** *(both lists after the change, each sorted by user id)*
 ```json
 {
-  "editors": [2, 5]
+  "editors": [2, 5],
+  "viewers": [3]
 }
 ```
 
 **Errors:**
-- `403 Forbidden` — user is not owner.
+- `403 Forbidden` — user is not the owner (also for editors and viewers of the recipe).
+- `404 Not Found` — recipe does not exist.
+- `422 Unprocessable` — `userIds` contains the owner, an unknown user id, or more than **100** distinct ids.
 
 ---
 
 ### `PUT /api/v1/recipes/:id/viewers`
 
-Set the viewer list for a recipe (replaces the current list).
+Set the viewer list for a recipe (replaces the current list). Same rules, response and errors as `PUT /editors`.
 
 **Request:**
 ```json
@@ -648,12 +724,10 @@ Set the viewer list for a recipe (replaces the current list).
 **Response `200 OK`:**
 ```json
 {
+  "editors": [2],
   "viewers": [3, 7]
 }
 ```
-
-**Errors:**
-- `403 Forbidden` — user is not owner.
 
 ---
 
@@ -698,6 +772,69 @@ Remove the current user's rating from a recipe. Requires at least `viewer` acces
 **Errors:**
 - `403 Forbidden` — user is not owner/editor/viewer.
 - `404 Not Found` — recipe does not exist.
+
+---
+
+## Recipe Notes
+
+A private note per user and recipe. Needs read access to the recipe (owner, editor or viewer): `404` when the recipe
+does not exist, `403` otherwise, as for `GET /recipes/:id`. Writing a note does not change the recipe's `updatedAt`.
+
+### `GET /api/v1/recipes/:id/notes/me`
+
+**Response `200 OK`:**
+```json
+{ "text": "Mehr Salz", "updatedAt": "2026-12-14T10:00:00+00:00" }
+```
+
+Without a note: `{ "text": "", "updatedAt": null }`.
+
+---
+
+### `PUT /api/v1/recipes/:id/notes/me`
+
+**Request:** `{ "text": "Mehr Salz" }`
+
+The text is trimmed, max. 5000 characters (`422`). An empty text deletes the note and answers
+`{ "text": "", "updatedAt": null }`.
+
+**Response `200 OK`:** same shape as `GET`.
+
+---
+
+## Recipe Comments
+
+Everyone with access to the recipe (owner, editors, viewers) reads and writes comments. The author and the recipe
+owner may delete a comment; comments cannot be edited. No access → `403`, unknown recipe → `404`.
+
+### `GET /api/v1/recipes/:id/comments?page=1&limit=20`
+
+Oldest first, paginated like the other lists.
+
+**Response `200 OK`:**
+```json
+{
+  "data": [
+    { "id": 12, "user": 3, "text": "Sehr lecker!", "createdAt": "2026-12-14T10:00:00+00:00" }
+  ],
+  "cursor": null
+}
+```
+
+---
+
+### `POST /api/v1/recipes/:id/comments`
+
+**Request:** `{ "text": "Sehr lecker!" }` — trimmed, 1–2000 characters (`422`).
+
+**Response `201 Created`:** the comment (shape as above).
+
+---
+
+### `DELETE /api/v1/recipes/:id/comments/:commentId`
+
+**Response `204 No Content`.** `403` unless the caller is the author or the recipe owner; `404` when the comment does
+not belong to this recipe.
 
 ---
 
@@ -754,6 +891,9 @@ Create a new category.
 ```
 
 **Response `200 OK`:** *(full category object; `recipes` starts as `[]`, `order` is auto-assigned)*
+
+`name` and `color` must be non-empty; `name`, `color`, `colorLight` and `colorDark` at most 200
+characters (`422` otherwise, also for `PUT`).
 
 ---
 
@@ -840,11 +980,13 @@ Reorder all categories at once. Expects the full list of category IDs in the des
 
 ## Groups
 
-Groups are user-curated sets of users, used for quick bulk-assignment when sharing recipes. A group has a single `owner` (its creator).
+Groups are user-curated lists of users, used for quick bulk-assignment when sharing recipes. A group has a single `owner` (its creator); `members` never contains the owner. A group grants **no** access by itself: sharing via a group adds its people individually to the recipe's `editors`/`viewers`. The "recipes of a group" are the recipes shared with **every** person of the group (`filters.group` in [`POST /recipes/search`](#post-apiv1recipessearch)); someone added to the group later does not see older recipes automatically.
+
+Owner and members see a group; only the owner changes or deletes it (`403` for members). Anyone else gets `404`.
 
 ### `GET /api/v1/groups`
 
-List all groups where the authenticated user is `owner` or `member`.
+List all groups where the authenticated user is `owner` or `member`, sorted by name (case-insensitive). Not paginated.
 
 **Response `200 OK`:**
 ```json
@@ -862,6 +1004,15 @@ List all groups where the authenticated user is `owner` or `member`.
 
 ---
 
+### `GET /api/v1/groups/:id`
+
+A single group (full group object as above).
+
+**Errors:**
+- `404 Not Found` — group does not exist or the user is neither owner nor member.
+
+---
+
 ### `POST /api/v1/groups`
 
 Create a new group. The authenticated user becomes the `owner`.
@@ -874,13 +1025,18 @@ Create a new group. The authenticated user becomes the `owner`.
 }
 ```
 
+`name` is trimmed and must be 1–60 characters. `members` (optional, default `[]`) must not contain the owner, only known user ids, at most **50** distinct ids; duplicates are collapsed.
+
 **Response `201 Created`:** *(full group object)*
+
+**Errors:**
+- `422 Unprocessable` — invalid `name` or `members` (see above).
 
 ---
 
 ### `PUT /api/v1/groups/:id`
 
-Update a group (name and/or members). Requires `owner` role.
+Update a group. Both fields are optional; an absent field stays unchanged, `members` replaces the whole list. Same validation as `POST`. Requires `owner` role.
 
 **Request:**
 ```json
@@ -893,7 +1049,9 @@ Update a group (name and/or members). Requires `owner` role.
 **Response `200 OK`:** *(full group object)*
 
 **Errors:**
-- `403 Forbidden` — user is not group owner.
+- `403 Forbidden` — user is a member, not the owner.
+- `404 Not Found` — group does not exist or the user is neither owner nor member.
+- `422 Unprocessable` — invalid `name` or `members`.
 
 ---
 
@@ -904,7 +1062,8 @@ Delete a group. Does **not** affect recipe access — users already added to rec
 **Response `204 No Content`**
 
 **Errors:**
-- `403 Forbidden` — user is not group owner.
+- `403 Forbidden` — user is a member, not the owner.
+- `404 Not Found` — group does not exist or the user is neither owner nor member.
 
 ---
 
@@ -952,11 +1111,11 @@ Images are stored on the server's disk, addressed by content hash. The database 
 
 ### `POST /api/v1/images`
 
-Upload an image. **Requires authentication** (`Authorization: Bearer <token>`). The uploader is recorded as `owner_id`. Body is the raw image binary (`Content-Type: image/jpeg`, `image/png`, or `image/webp`) — not multipart. The format is detected from magic bytes, not the request header. Max body size: 8 MiB.
+Upload an image. **Requires authentication** (`Authorization: Bearer <token>`). The uploader is recorded as `owner_id`. Body is the raw image binary (`Content-Type: image/jpeg`, `image/png`, or `image/webp`) — not multipart. The format is detected from magic bytes, not the request header; SVG, HTML and anything else is `422`. Max body size: 8 MiB.
 
 **Response `201 Created`** for a new image, **`200 OK`** when re-uploading identical
 bytes (the content hash already exists, so the existing row is returned — the upload
-is idempotent):
+is idempotent; the owner stays, but the caller is recorded as an uploader and may use the image in recipes):
 ```json
 {
   "id": 7,
@@ -967,7 +1126,10 @@ is idempotent):
 
 **Errors:**
 - `401 Unauthorized` — missing or invalid access token.
+- `413 QUOTA_EXCEEDED` — the new bytes would take the caller's images (owned, incl. profile picture) over the
+  storage quota (`UPLOAD_QUOTA_MB`, default 200). Re-uploading known bytes takes no space and is always accepted.
 - `422 Unprocessable Entity` — empty body, or unsupported format (only JPEG, PNG, WEBP).
+- `429 TOO_MANY_REQUESTS` — more than 10 uploads in a burst / 1 per minute sustained per client IP.
 
 ---
 
@@ -982,6 +1144,8 @@ Retrieve an image by its content hash. **Public** — no authentication required
 Content-Type: image/jpeg
 ETag: "a3f8c2d1e5..."
 Cache-Control: public, max-age=31536000, immutable
+X-Content-Type-Options: nosniff
+Content-Security-Policy: sandbox; default-src 'none'
 ```
 
 > Because images are content-addressed (hash = filename), they are immutable — aggressive caching is safe.
@@ -1018,22 +1182,57 @@ Retrieve a tag's SVG icon by tag ID. Returns the raw SVG. Only available for tag
 ```
 Content-Type: image/svg+xml
 Cache-Control: public, max-age=86400
+X-Content-Type-Options: nosniff
+Content-Security-Policy: sandbox; default-src 'none'
 ```
 
 **Errors:**
 - `404 Not Found` — tag has no icon.
 
+> Icons are global, so there is no upload endpoint: the operator sets them with the `tag-icon` CLI (see README).
+> `PUT /tags/:id/icon` answers `405` (`401` without a token).
+
 ---
 
-### `PUT /api/v1/tags/:id/icon`
+## URL Import
 
-Upload a new SVG icon for a tag. The body must be a valid SVG file.
+The server only **fetches** foreign content; the client parses the page itself (`schema.org/Recipe`). Both endpoints
+require authentication and are rate limited per user (10 per minute, burst 10; `429 TOO_MANY_REQUESTS` in the
+standard envelope; off when `RATE_LIMIT_MODE=disabled`).
 
-**Response `204 No Content`**
+Fetch rules (both endpoints): only `http`/`https`. Private, loopback, link-local, carrier-grade-NAT, multicast and
+other non-public addresses are refused — checked for the first URL and **after every redirect**, after DNS
+resolution, and again by the HTTP client's own resolver (so a name that resolves differently on the second lookup
+cannot reach an internal address). Max. 5 redirects, 10 s for the whole download, no system proxy.
+`IMPORT_ALLOW_PRIVATE_IPS` exempts single addresses (tests only; empty by default).
 
-**Errors:**
-- `422 Unprocessable Entity` — empty body or invalid SVG format.
-- `404 Not Found` — tag does not exist.
+Errors (standard envelope):
+
+| Status | `code`                | When                                                               |
+|--------|-----------------------|--------------------------------------------------------------------|
+| `422`  | `IMPORT_URL_INVALID`  | Not an absolute `http(s)` URL (also as a redirect target)          |
+| `422`  | `IMPORT_BLOCKED`      | The address (or a redirect target) is not public                   |
+| `422`  | `IMPORT_WRONG_TYPE`   | Page: not `text/html`. Image: `Content-Type` clearly not an image  |
+| `502`  | `IMPORT_FETCH_FAILED` | No answer, non-2xx status, too many redirects or timeout           |
+| `413`  | `IMPORT_TOO_LARGE`    | Page over 5 MiB, image over 8 MiB                                  |
+
+### `POST /api/v1/import/page`
+
+**Request:** `{ "url": "https://example.com/rezept" }`
+
+**Response `200 OK`:** `{ "url": "https://example.com/rezept/", "html": "<!doctype html>…" }` — `url` is the address
+after redirects. The body is decoded as UTF-8 unless the `Content-Type` (or, without a charset there, a
+`<meta charset>` in the first 2 KiB) names a Latin-1 / windows-1252 charset.
+
+---
+
+### `POST /api/v1/import/image`
+
+**Request:** `{ "url": "https://example.com/bild.jpg" }`
+
+Downloads the image under the rules above and stores it exactly like `POST /images` (owner = caller; only JPEG, PNG,
+WEBP by magic bytes, otherwise `422 UNPROCESSABLE`). **Response** `201 Created` / `200 OK` with `{ "id", "hash",
+"name" }`, as for `POST /images`.
 
 ---
 
@@ -1129,7 +1328,9 @@ server → client (event):    { type: string, payload?: unknown }   // no id
 | `TRUSTED_PROXIES`       | *(empty)*                   | Comma-separated proxy IPs/CIDRs trusted in `proxy` mode.                    |
 | `CORS_ALLOWED_ORIGINS`  | `http://localhost:5173`     | Comma-separated allowed browser origins.                                    |
 | `IMAGE_STORAGE_PATH`    | *(app default)*             | Root directory for content-addressed image files.                           |
+| `UPLOAD_QUOTA_MB`       | `200`                       | Storage per user for owned images (MiB, > 0); above it uploads get `413`.    |
 | `DATABASE_URL`          | *(required)*                | PostgreSQL connection string.                                               |
+| `IMPORT_ALLOW_PRIVATE_IPS` | *(empty)*                | Comma-separated IPs the URL import may fetch although non-public (tests only). |
 
 ### Rate limiting topology (`RATE_LIMIT_MODE`)
 
@@ -1219,6 +1420,7 @@ CORS_ALLOWED_ORIGINS=https://app.example.com
 | `PUT`    | `/api/v1/users/me`                    | yes  | Replace own profile (name + email required)      |
 | `PUT`    | `/api/v1/users/me/profile-picture`    | yes  | Upload/replace profile picture                   |
 | `DELETE` | `/api/v1/users/me/profile-picture`    | yes  | Remove profile picture                           |
+| `GET`    | `/api/v1/users/me/units`              | yes  | Distinct units from own recipes                  |
 | `GET`    | `/api/v1/users/search?q=...`          | yes  | Search users by name (invite dropdown)           |
 | `GET`    | `/api/v1/users?ids=2,3,5`             | yes  | Bulk user lookup (id → name/picture)             |
 | `GET`    | `/api/v1/recipes`                     | yes  | List recipes (preview, paginated)                |
@@ -1232,6 +1434,11 @@ CORS_ALLOWED_ORIGINS=https://app.example.com
 | `PUT`    | `/api/v1/recipes/:id/viewers`         | yes  | Set viewer list                                  |
 | `PUT`    | `/api/v1/recipes/:id/ratings/me`      | yes  | Set own rating                                   |
 | `DELETE` | `/api/v1/recipes/:id/ratings/me`      | yes  | Remove own rating                                |
+| `GET`    | `/api/v1/recipes/:id/notes/me`        | yes  | Own private note                                 |
+| `PUT`    | `/api/v1/recipes/:id/notes/me`        | yes  | Set own note (empty text deletes it)             |
+| `GET`    | `/api/v1/recipes/:id/comments`        | yes  | List comments (oldest first, paginated)          |
+| `POST`   | `/api/v1/recipes/:id/comments`        | yes  | Add comment                                      |
+| `DELETE` | `/api/v1/recipes/:id/comments/:cid`   | yes  | Delete comment (author or recipe owner)          |
 | `GET`    | `/api/v1/categories`                  | yes  | List own categories                              |
 | `POST`   | `/api/v1/categories`                  | yes  | Create category                                  |
 | `PUT`    | `/api/v1/categories/:id`              | yes  | Update category metadata                         |
@@ -1239,6 +1446,7 @@ CORS_ALLOWED_ORIGINS=https://app.example.com
 | `PUT`    | `/api/v1/categories/:id/recipes`      | yes  | Set recipes in category                          |
 | `PUT`    | `/api/v1/categories/order`            | yes  | Reorder categories                               |
 | `GET`    | `/api/v1/groups`                      | yes  | List own groups                                  |
+| `GET`    | `/api/v1/groups/:id`                  | yes  | Get one group                                    |
 | `POST`   | `/api/v1/groups`                      | yes  | Create group                                     |
 | `PUT`    | `/api/v1/groups/:id`                  | yes  | Update group                                     |
 | `DELETE` | `/api/v1/groups/:id`                  | yes  | Delete group                                     |
@@ -1248,4 +1456,6 @@ CORS_ALLOWED_ORIGINS=https://app.example.com
 | `POST`   | `/api/v1/images`                      | yes  | Upload image (records owner)                     |
 | `GET`    | `/api/v1/images/:hash`                | no   | Get image by hash (public, cacheable)            |
 | `DELETE` | `/api/v1/images/:hash`                | yes  | Delete image (owner only; non-owner 404)         |
+| `POST`   | `/api/v1/import/page`                 | yes  | Fetch a foreign page for the URL import          |
+| `POST`   | `/api/v1/import/image`                | yes  | Fetch and store a foreign image (like upload)    |
 | `POST`   | `/api/v1/sync`                        | yes  | Submit offline change backlog                    |

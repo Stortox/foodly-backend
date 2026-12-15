@@ -2,7 +2,10 @@
 //!
 //! Provides handlers for listing, creating, reading, updating, deleting,
 //! and copying recipes using PostgreSQL via `diesel-async`.
+mod comments;
 mod helpers;
+mod notes;
+mod sharing;
 
 use crate::models::recipe::{
     CreateRecipe, ImageRef, Order, Recipe, RecipeAccessRights, RecipeFilters, RecipePreview,
@@ -12,7 +15,7 @@ use crate::{AppState, error::AppError};
 use axum::{
     Extension, Json, Router,
     extract::{Path, Query, State},
-    routing::{get, post},
+    routing::{delete, get, post, put},
 };
 use diesel::prelude::*;
 use diesel::result::OptionalExtension;
@@ -62,6 +65,20 @@ pub fn router() -> Router<AppState> {
             "/{id}/ratings/me",
             axum::routing::put(set_my_rating).delete(delete_my_rating),
         )
+        .route(
+            "/{id}/notes/me",
+            get(notes::get_my_note).put(notes::put_my_note),
+        )
+        .route(
+            "/{id}/comments",
+            get(comments::list_comments).post(comments::add_comment),
+        )
+        .route(
+            "/{id}/comments/{comment_id}",
+            delete(comments::delete_comment),
+        )
+        .route("/{id}/editors", put(sharing::set_editors))
+        .route("/{id}/viewers", put(sharing::set_viewers))
 }
 
 /// Hard ceiling for the `page` query parameter. `offset = (page - 1) * limit`
@@ -249,6 +266,17 @@ async fn create_recipe(
     Extension(user_id): Extension<i64>,
     Json(payload): Json<CreateRecipe>,
 ) -> Result<Json<Recipe>, AppError> {
+    insert_recipe(state, user_id, payload, None).await
+}
+
+/// Creates a recipe owned by `user_id`. `copied_from` is the source recipe of
+/// a copy: its images may be reused even if they belong to someone else.
+async fn insert_recipe(
+    state: AppState,
+    user_id: i64,
+    payload: CreateRecipe,
+    copied_from: Option<i64>,
+) -> Result<Json<Recipe>, AppError> {
     if payload.name.is_empty() {
         return Err(AppError::Unprocessable("Name cannot be empty".into()));
     }
@@ -259,6 +287,8 @@ async fn create_recipe(
 
     let rec_id = conn
         .transaction::<_, AppError, _>(async move |conn| {
+            let attached_to: Vec<i64> = copied_from.into_iter().collect();
+            helpers::check_image_refs(u_id, &payload, &attached_to, conn).await?;
             let rec_id: i64 = diesel::insert_into(recipes::table)
                 .values((
                     recipes::owner_id.eq(u_id),
@@ -310,6 +340,7 @@ async fn update_recipe(
 
     conn.transaction::<_, AppError, _>(async move |conn| {
         helpers::check_can_edit(r_id, u_id, conn).await?;
+        helpers::check_image_refs(u_id, &payload, &[r_id], conn).await?;
         helpers::update_recipe_metadata(r_id, &payload, conn).await?;
         helpers::replace_recipe_tags(r_id, payload.tags.clone(), conn).await?;
         helpers::replace_recipe_images(r_id, payload.images.clone(), conn).await?;
@@ -365,7 +396,7 @@ async fn copy_recipe(
 
     let create_payload = helpers::create_recipe_copy(original);
 
-    create_recipe(State(state), Extension(user_id), Json(create_payload)).await
+    insert_recipe(state, user_id, create_payload, Some(id)).await
 }
 
 /// `PUT /recipes/{id}/ratings/me`: sets or replaces the caller's rating.
@@ -438,6 +469,26 @@ fn visibility_guard(u_id: i64) -> Cond<'static> {
                     .filter(recipe_viewers::recipe_id.eq(recipes::id))
                     .filter(recipe_viewers::user_id.eq(u_id)),
             )),
+    )
+}
+
+/// Recipes that every person of group `g_id` (owner and members) can see as
+/// owner, editor or viewer: no person of the group may lack access.
+fn group_access_guard(g_id: i64) -> Cond<'static> {
+    Box::new(
+        // The EXISTS keeps a group deleted after the 404 check from turning
+        // the NOT EXISTS (over an empty person list) into "no filter".
+        diesel::dsl::sql::<Bool>("(EXISTS (SELECT 1 FROM groups WHERE id = ")
+            .bind::<diesel::sql_types::BigInt, _>(g_id)
+            .sql(") AND NOT EXISTS (SELECT 1 FROM (SELECT owner_id AS uid FROM groups WHERE id = ")
+            .bind::<diesel::sql_types::BigInt, _>(g_id)
+        .sql(" UNION SELECT user_id FROM group_members WHERE group_id = ")
+        .bind::<diesel::sql_types::BigInt, _>(g_id)
+        .sql(
+            ") AS p WHERE recipes.owner_id <> p.uid \
+             AND NOT EXISTS (SELECT 1 FROM recipe_editors e WHERE e.recipe_id = recipes.id AND e.user_id = p.uid) \
+             AND NOT EXISTS (SELECT 1 FROM recipe_viewers v WHERE v.recipe_id = recipes.id AND v.user_id = p.uid)))",
+        ),
     )
 }
 
@@ -535,6 +586,11 @@ fn search_condition(u_id: i64, filters: Option<&RecipeFilters>) -> Cond<'static>
     let mut guard = visibility_guard(u_id);
 
     if let Some(f) = filters {
+        // The group's visibility (404) is checked by the caller, which has the connection.
+        if let Some(g_id) = f.group {
+            guard = and(guard, group_access_guard(g_id));
+        }
+
         let has_access = nonempty(&f.access_rights).is_some();
         let has_shares = nonempty(&f.share_states).is_some();
 
@@ -674,7 +730,7 @@ async fn fetch_recipes(
     query: RecipeSearchQuery,
 ) -> Result<PaginatedResponse<RecipePreview>, AppError> {
     let u_id = user_id;
-    let limit = pagination.limit.unwrap_or(20).min(100);
+    let limit = pagination.limit.unwrap_or(20).clamp(1, 100);
     let page = pagination.page.unwrap_or(1).clamp(1, MAX_PAGE);
     let offset = (page - 1) * limit;
 
@@ -688,6 +744,10 @@ async fn fetch_recipes(
     }
 
     let mut conn = state.pool.get().await?;
+
+    if let Some(g_id) = query.filters.as_ref().and_then(|f| f.group) {
+        crate::api::rest::groups::visible_group(&mut conn, g_id, u_id).await?;
+    }
 
     let total: i64 = recipes::table
         .into_boxed()

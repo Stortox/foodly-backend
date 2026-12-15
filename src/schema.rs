@@ -31,6 +31,7 @@ diesel::table! {
         hash -> Text,
         name -> Nullable<Text>,
         owner_id -> Nullable<BigInt>,
+        size_bytes -> BigInt,
     }
 }
 
@@ -125,6 +126,25 @@ diesel::table! {
 }
 
 diesel::table! {
+    recipe_notes (recipe_id, user_id) {
+        recipe_id -> BigInt,
+        user_id -> BigInt,
+        text -> Text,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    recipe_comments (id) {
+        id -> BigInt,
+        recipe_id -> BigInt,
+        user_id -> BigInt,
+        text -> Text,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
     user_categories (id) {
         id -> BigInt,
         user_id -> BigInt,
@@ -151,6 +171,9 @@ diesel::table! {
         token_hash -> Text,
         expires_at -> Timestamptz,
         created_at -> Timestamptz,
+        family_id -> Text,
+        family_expires_at -> Timestamptz,
+        used_at -> Nullable<Timestamptz>,
     }
 }
 
@@ -189,6 +212,13 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    image_uploaders (image_id, user_id) {
+        image_id -> BigInt,
+        user_id -> BigInt,
+    }
+}
+
 // Foreign-key relations used by DSL joins in the codebase.
 diesel::joinable!(recipe_ingredients -> sections (section_id));
 diesel::joinable!(recipe_ingredients -> ingredients (ingredient_id));
@@ -208,6 +238,8 @@ diesel::allow_tables_to_appear_in_same_query!(
     recipe_viewers,
     recipe_tags,
     recipe_images,
+    recipe_notes,
+    recipe_comments,
     user_ratings,
     user_categories,
     user_category_recipes,
@@ -216,4 +248,5 @@ diesel::allow_tables_to_appear_in_same_query!(
     groups,
     group_members,
     invite_codes,
+    image_uploaders,
 );

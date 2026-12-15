@@ -54,12 +54,19 @@ CREATE TABLE refresh_tokens (
     id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     user_id    BIGINT      NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     token_hash TEXT        NOT NULL UNIQUE,  -- hash of the refresh token (never store raw)
-    expires_at TIMESTAMPTZ NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    expires_at TIMESTAMPTZ NOT NULL,              -- min(created_at + REFRESH_TOKEN_EXPIRY_DAYS, family_expires_at)
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    family_id  TEXT        NOT NULL,              -- one per login; rotations stay in the family (013)
+    family_expires_at TIMESTAMPTZ NOT NULL,       -- login + 90 days, absolute
+    used_at    TIMESTAMPTZ                        -- set on rotation; used rows kept for reuse detection
 );
 
 CREATE INDEX idx_refresh_tokens_user ON refresh_tokens(user_id);
+CREATE INDEX idx_refresh_tokens_family ON refresh_tokens(family_id);
 ```
+
+> Replaying a used token more than 10 s after its rotation deletes the whole family. Rows of expired
+> families are removed on the user's next login.
 
 > **Unused today:** `ws_tickets` is created by `001_users_and_auth.sql` and mapped in `schema.rs`, but no code path
 > reads or writes it yet — it was sketched for short-lived WebSocket auth. Revisit when the WS layer lands.
@@ -101,7 +108,8 @@ CREATE TABLE images (
     id       BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     hash     TEXT NOT NULL UNIQUE,   -- content hash = filename on disk
     name     TEXT,                   -- optional display name
-    owner_id BIGINT REFERENCES users(id)  -- uploader; NULL for legacy/system images
+    owner_id BIGINT REFERENCES users(id),  -- uploader; NULL for legacy/system images
+    size_bytes BIGINT NOT NULL DEFAULT 0   -- for the per-user quota; 0 for images before 012
 );
 
 CREATE INDEX idx_images_owner_id ON images(owner_id);
@@ -109,6 +117,19 @@ CREATE INDEX idx_images_owner_id ON images(owner_id);
 
 > The actual image binary lives on disk at `<storage_root>/<hash[0:2]>/<hash[2:4]>/<hash>`. `owner_id`
 > records who uploaded the image so that only the owner may delete it.
+
+### `image_uploaders`
+
+Everyone who uploaded an image's bytes (the owner included). Recipes may only reference images the user
+owns or has uploaded, or that are already attached to the recipe.
+
+```sql
+CREATE TABLE image_uploaders (
+    image_id BIGINT NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+    user_id  BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    PRIMARY KEY (image_id, user_id)
+);
+```
 
 ---
 
@@ -276,6 +297,37 @@ CREATE TABLE user_ratings (
 
 > Ratings are embedded in the recipe response as `recipe.rating[]`. This table is
 > never directly exposed via the API as a standalone resource.
+
+---
+
+### `recipe_notes`
+
+```sql
+CREATE TABLE recipe_notes (
+    recipe_id  BIGINT      NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+    user_id    BIGINT      NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    text       TEXT        NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (recipe_id, user_id)
+);
+```
+
+> One private note per user and recipe. An empty note is deleted, not stored.
+
+---
+
+### `recipe_comments`
+
+```sql
+CREATE TABLE recipe_comments (
+    id         BIGINT      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    recipe_id  BIGINT      NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+    user_id    BIGINT      NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    text       TEXT        NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX recipe_comments_recipe_created_idx ON recipe_comments (recipe_id, created_at, id);
+```
 
 ---
 

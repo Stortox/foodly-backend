@@ -5,30 +5,73 @@ use crate::models::recipe::{
 use diesel::prelude::*;
 use diesel::result::OptionalExtension;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
+use std::collections::HashSet;
 
 use crate::schema::{
-    ingredients, recipe_editors, recipe_images, recipe_ingredients, recipe_tags, recipe_viewers,
-    recipes, sections, steps,
+    image_uploaders, images, ingredients, recipe_editors, recipe_images, recipe_ingredients,
+    recipe_tags, recipe_viewers, recipes, sections, steps,
 };
 
-/// Upper bound on ingredients summed across all sections of a recipe.
-///
-/// Ingredient lists used to be inserted one row per statement; an unbounded
-/// list meant tens of thousands of sequential round-trips inside a single
-/// transaction. The batch insert below removes that cost, and this cap keeps
-/// the statement size itself bounded.
-pub(super) const MAX_RECIPE_ITEMS: usize = 1000;
-
-/// Rejects payloads whose combined ingredient count exceeds [`MAX_RECIPE_ITEMS`].
+/// Rejects payloads over the field limits in [`crate::services::validation`]:
+/// title length, free-text lengths, and the step and ingredient counts summed
+/// across all sections (which also bounds the batch insert statements).
 pub(super) fn validate_recipe_limits(payload: &CreateRecipe) -> Result<(), AppError> {
-    let total: usize = payload
-        .sections
-        .iter()
-        .map(|section| section.ingredients.len())
-        .sum();
-    if total > MAX_RECIPE_ITEMS {
+    use crate::services::validation::{
+        MAX_RECIPE_INGREDIENTS, MAX_RECIPE_NOTES, MAX_RECIPE_SECTIONS, MAX_RECIPE_STEPS,
+        MAX_RECIPE_TAGS, MAX_TEXT_CHARS, MAX_TITLE_CHARS, check_max_chars, check_opt_max_chars,
+    };
+
+    for (field, count, max) in [
+        ("sections", payload.sections.len(), MAX_RECIPE_SECTIONS),
+        ("notes", payload.notes.len(), MAX_RECIPE_NOTES),
+        ("tags", payload.tags.len(), MAX_RECIPE_TAGS),
+    ] {
+        if count > max {
+            return Err(AppError::Unprocessable(format!(
+                "{field} accepts at most {max} entries"
+            )));
+        }
+    }
+    for tag in &payload.tags {
+        check_max_chars("tags", tag, MAX_TITLE_CHARS)?;
+    }
+
+    check_max_chars("name", &payload.name, MAX_TITLE_CHARS)?;
+    check_opt_max_chars("source", payload.source.as_deref(), MAX_TEXT_CHARS)?;
+    check_opt_max_chars("time", payload.time.as_deref(), MAX_TEXT_CHARS)?;
+    check_opt_max_chars("sizeText", payload.size_text.as_deref(), MAX_TEXT_CHARS)?;
+    for note in &payload.notes {
+        check_max_chars("notes", note, MAX_TEXT_CHARS)?;
+    }
+
+    let mut steps = 0;
+    let mut ingredients = 0;
+    for section in &payload.sections {
+        check_opt_max_chars("sections.name", section.name.as_deref(), MAX_TEXT_CHARS)?;
+        for step in &section.steps {
+            check_max_chars("sections.steps", step, MAX_TEXT_CHARS)?;
+        }
+        for item in &section.ingredients {
+            check_opt_max_chars("ingredients.text", item.text.as_deref(), MAX_TEXT_CHARS)?;
+            check_opt_max_chars("ingredients.amount", item.amount.as_deref(), MAX_TEXT_CHARS)?;
+            check_opt_max_chars(
+                "ingredients.amountPrefix",
+                item.amount_prefix.as_deref(),
+                MAX_TEXT_CHARS,
+            )?;
+            check_opt_max_chars("ingredients.unit", item.unit.as_deref(), MAX_TEXT_CHARS)?;
+        }
+        steps += section.steps.len();
+        ingredients += section.ingredients.len();
+    }
+    if steps > MAX_RECIPE_STEPS {
         return Err(AppError::Unprocessable(format!(
-            "sections accept at most {MAX_RECIPE_ITEMS} ingredients in total"
+            "sections accept at most {MAX_RECIPE_STEPS} steps in total"
+        )));
+    }
+    if ingredients > MAX_RECIPE_INGREDIENTS {
+        return Err(AppError::Unprocessable(format!(
+            "sections accept at most {MAX_RECIPE_INGREDIENTS} ingredients in total"
         )));
     }
     if matches!(&payload.nutrition, Some(Some(n)) if !n.is_valid()) {
@@ -251,6 +294,74 @@ pub(super) async fn insert_recipe_images(
     Ok(())
 }
 
+/// Rejects image ids in `images` / `mainImage` the user may not attach (422).
+///
+/// Allowed are images the user owns or has uploaded, and images already
+/// attached (gallery or main image) to one of `attached_to`: the recipe being
+/// edited, so an editor keeps the owner's photos, or the source of a copy.
+/// Unknown ids are rejected the same way, so ids cannot be probed.
+pub(super) async fn check_image_refs(
+    u_id: i64,
+    payload: &CreateRecipe,
+    attached_to: &[i64],
+    conn: &mut AsyncPgConnection,
+) -> Result<(), AppError> {
+    let requested: Vec<i64> = payload
+        .images
+        .iter()
+        .copied()
+        .chain(payload.main_image)
+        .collect();
+    if requested.is_empty() {
+        return Ok(());
+    }
+
+    let allowed: HashSet<i64> = images::table
+        .filter(images::id.eq_any(&requested))
+        .filter(
+            images::owner_id
+                .assume_not_null()
+                .eq(u_id)
+                .or(diesel::dsl::exists(
+                    image_uploaders::table
+                        .filter(image_uploaders::image_id.eq(images::id))
+                        .filter(image_uploaders::user_id.eq(u_id)),
+                ))
+                .or(diesel::dsl::exists(
+                    recipe_images::table
+                        .filter(recipe_images::recipe_id.eq_any(attached_to))
+                        .filter(recipe_images::image_id.eq(images::id)),
+                ))
+                .or(diesel::dsl::exists(
+                    recipes::table
+                        .filter(recipes::id.eq_any(attached_to))
+                        .filter(recipes::main_image_id.eq(images::id.nullable())),
+                )),
+        )
+        .select(images::id)
+        .load::<i64>(conn)
+        .await?
+        .into_iter()
+        .collect();
+
+    if let Some(id) = payload.main_image.filter(|id| !allowed.contains(id)) {
+        return Err(AppError::Unprocessable(format!(
+            "mainImage: image {id} does not exist or may not be used"
+        )));
+    }
+    if let Some((pos, id)) = payload
+        .images
+        .iter()
+        .enumerate()
+        .find(|(_, id)| !allowed.contains(id))
+    {
+        return Err(AppError::Unprocessable(format!(
+            "images[{pos}]: image {id} does not exist or may not be used"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) async fn replace_recipe_tags(
     r_id: i64,
     tags: Vec<String>,
@@ -288,6 +399,46 @@ pub(super) async fn replace_recipe_sections(
         insert_section(sec, r_id, s_pos, conn).await?;
     }
     Ok(())
+}
+
+/// Read access as for `GET /recipes/{id}`: 404 when the recipe does not exist,
+/// 403 unless the user is owner, editor or viewer. Returns the owner id.
+pub(super) async fn check_can_read(
+    r_id: i64,
+    u_id: i64,
+    conn: &mut AsyncPgConnection,
+) -> Result<i64, AppError> {
+    let owner_id: i64 = recipes::table
+        .filter(recipes::id.eq(r_id))
+        .select(recipes::owner_id)
+        .first(conn)
+        .await
+        .optional()?
+        .ok_or_else(|| AppError::NotFound("Recipe not found".into()))?;
+
+    if owner_id == u_id {
+        return Ok(owner_id);
+    }
+
+    let is_shared: bool = diesel::select(
+        diesel::dsl::exists(
+            recipe_editors::table
+                .filter(recipe_editors::recipe_id.eq(r_id))
+                .filter(recipe_editors::user_id.eq(u_id)),
+        )
+        .or(diesel::dsl::exists(
+            recipe_viewers::table
+                .filter(recipe_viewers::recipe_id.eq(r_id))
+                .filter(recipe_viewers::user_id.eq(u_id)),
+        )),
+    )
+    .first(conn)
+    .await?;
+
+    if !is_shared {
+        return Err(AppError::Forbidden);
+    }
+    Ok(owner_id)
 }
 
 pub(super) async fn check_can_edit(
