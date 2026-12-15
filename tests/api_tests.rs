@@ -4715,6 +4715,49 @@ async fn test_recipe_copy_without_body_is_unchanged() {
 }
 
 #[tokio::test]
+async fn test_recipe_copy_empty_json_body_is_plain_copy_and_bad_json_is_400() {
+    let app = app(test_state().await);
+    let (token, _) = register_test_user(&app, "O", "copy541j@example.com", "Password123!").await;
+    let r_id = create_test_recipe(&app, &token, "Suppe").await["id"]
+        .as_i64()
+        .unwrap();
+
+    let copy_with_body = |body: &'static str| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/recipes/{r_id}/copy"))
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+
+    let (status, copy) = copy_with_body("").await;
+    assert_eq!(status, StatusCode::OK, "JSON header without body: 1:1 copy");
+    assert_eq!(copy["name"], "Suppe (Copy)");
+
+    let (status, _) = copy_with_body("{not json").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = copy_with_body(r#"{"tags": []}"#).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "missing name");
+}
+
+#[tokio::test]
 async fn test_recipe_may_use_own_profile_picture_bytes() {
     let app = app(test_state().await);
     let (token_a, _) = register_test_user(&app, "A", "img496p1@example.com", "Password123!").await;
