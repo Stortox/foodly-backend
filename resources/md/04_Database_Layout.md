@@ -338,7 +338,8 @@ CREATE INDEX idx_recipe_ingredients_section ON recipe_ingredients(section_id);
 CREATE TABLE user_ratings (
     recipe_id BIGINT NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
     user_id   BIGINT NOT NULL REFERENCES users(id)   ON DELETE CASCADE,
-    rating    SMALLINT NOT NULL CHECK (rating >= 1 AND rating <= 5),
+    -- Rating in quarters: 4 = 1.00 … 17 = 4.25 … 20 = 5.00 (migration 016).
+    rating_quarters SMALLINT NOT NULL CHECK (rating_quarters BETWEEN 4 AND 20),
 
     PRIMARY KEY (recipe_id, user_id)
 );
@@ -551,7 +552,7 @@ erDiagram
     user_ratings {
         bigint recipe_id PK_FK
         bigint user_id PK_FK
-        smallint rating
+        smallint rating_quarters
     }
 
     user_categories {
