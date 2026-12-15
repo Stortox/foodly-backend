@@ -5283,8 +5283,12 @@ async fn test_ingredient_starter_list_keeps_existing_entries() {
     exec_sql(
         &state,
         "DELETE FROM data_migrations WHERE name = '015_ingredient_starter_list';
-         INSERT INTO ingredients (id, name) OVERRIDING SYSTEM VALUE VALUES (1, 'zwiebel'), (2, 'Altbestand');
-         INSERT INTO ingredient_aliases (ingredient_id, alias) VALUES (2, 'knoblauch'), (2, 'Rinderhack');",
+         ALTER TABLE ingredients ALTER COLUMN id RESTART WITH 1;
+         ALTER TABLE ingredient_aliases ALTER COLUMN id RESTART WITH 1;
+         INSERT INTO ingredients (id, name) OVERRIDING SYSTEM VALUE
+             VALUES (1, 'zwiebel'), (2, 'Altbestand'), (3, 'Salatgurke');
+         INSERT INTO ingredient_aliases (id, ingredient_id, alias) OVERRIDING SYSTEM VALUE
+             VALUES (1, 2, 'knoblauch'), (2, 2, 'Rinderhack');",
     )
     .await;
     foodly_backend::db::run_migrations(&state.pool)
@@ -5292,12 +5296,16 @@ async fn test_ingredient_starter_list_keeps_existing_entries() {
         .unwrap();
 
     let list = starter_list();
-    // "Zwiebel" exists, "Knoblauch" is a live alias: both are skipped.
+    // "Zwiebel" exists, "Knoblauch" is a live alias: both are skipped. The
+    // explicit ids above did not advance the identity sequences.
     let (ingredients, _, _) = catalog_counts(&state, None).await;
-    assert_eq!(ingredients, list.len() as i64);
+    assert_eq!(ingredients, list.len() as i64 + 1);
     assert_eq!(catalog_counts(&state, Some("Zwiebel")).await.0, 1);
     assert_eq!(catalog_counts(&state, Some("Knoblauch")).await.0, 0);
     assert_eq!(catalog_counts(&state, Some("Rinderhackfleisch")).await.0, 1);
+    // "Gurke" is new, but its alias "Salatgurke" is a live name and stays one.
+    assert_eq!(catalog_counts(&state, Some("Gurke")).await.0, 1);
+    assert_eq!(catalog_counts(&state, Some("Salatgurke")).await.0, 1);
 
     #[derive(diesel::QueryableByName)]
     struct Row {
@@ -5312,7 +5320,7 @@ async fn test_ingredient_starter_list_keeps_existing_entries() {
              SELECT string_agg(alias, ',' ORDER BY lower(alias)) FROM ingredient_aliases WHERE ingredient_id = 2
              UNION ALL
              SELECT count(*)::text FROM ingredient_aliases a JOIN ingredients i ON i.id = a.ingredient_id
-              WHERE i.name = 'Zwiebel' OR lower(a.alias) = 'gemüsezwiebel'",
+              WHERE i.name = 'Zwiebel' OR lower(a.alias) IN ('gemüsezwiebel', 'salatgurke')",
         ),
         &mut conn,
     )
@@ -5322,6 +5330,25 @@ async fn test_ingredient_starter_list_keeps_existing_entries() {
     // The live row is untouched, it keeps its aliases, and the skipped
     // entry's aliases are not attached anywhere.
     assert_eq!(rows, ["zwiebel|-|sonstiges", "knoblauch,Rinderhack", "0"]);
+    drop(conn);
+
+    // The collision triggers the migration switched off are active again.
+    assert!(
+        try_exec_sql(
+            &state,
+            "INSERT INTO ingredient_aliases (ingredient_id, alias) SELECT id, 'Gurke' FROM ingredients WHERE name = 'Altbestand'",
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        try_exec_sql(
+            &state,
+            "INSERT INTO ingredients (name) VALUES ('rinderhack')"
+        )
+        .await
+        .is_err()
+    );
 }
 
 /// The checked-in migration matches the JSON, and the JSON passes

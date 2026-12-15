@@ -39,6 +39,10 @@ without a regenerated migration, or a JSON that fails the check, fails the tests
 - **Safe on a database with ingredients.** A JSON entry whose name already exists case-insensitively, as a name or as an
   alias, is skipped together with its aliases and unit weights; existing rows are never changed. An alias that is
   already taken (as an alias or a name) is skipped. The whole migration runs in one transaction.
+- **Triggers:** 014's name/alias collision triggers take one advisory lock per row, which for ~1,650 rows can exhaust
+  the shared lock table when several test databases migrate in parallel. 015 disables those two triggers inside its
+  transaction, enforces the rule itself, verifies it at the end (no alias equals a name) and re-enables them.
+- **Identity sequences** are moved past existing ids first, in case rows were inserted with explicit ids.
 - **Changing the data later:** a new migration is needed (016+), since 015 has already run on every existing database.
   Regenerating 015 only affects fresh databases.
 

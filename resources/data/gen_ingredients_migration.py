@@ -56,6 +56,8 @@ def normalize_unit(unit):
 
 def values(rows, first_row_casts):
     """A VALUES list; the casts on the first row fix the column types even where a column starts with NULL."""
+    if not rows:
+        sys.exit('the generator expects at least one ingredient, alias and unit weight')
     lines = []
     for i, row in enumerate(rows):
         cells = [f'{c}::{t}' if i == 0 and t else c for c, t in zip(row, first_row_casts)]
@@ -97,6 +99,21 @@ BEGIN
         RETURN;
     END IF;
 
+    -- 014's collision triggers take one advisory lock per row, about 1,650 here: several test databases
+    -- migrating in parallel would exhaust the shared lock table. The statements below keep the same rule
+    -- themselves (names vs. aliases), the check at the end verifies it, and the SHARE ROW EXCLUSIVE locks
+    -- of ALTER TABLE keep other writers out until commit.
+    ALTER TABLE ingredients DISABLE TRIGGER ingredients_alias_collision;
+    ALTER TABLE ingredient_aliases DISABLE TRIGGER ingredient_aliases_name_collision;
+
+    -- Rows inserted with explicit ids (OVERRIDING SYSTEM VALUE) do not advance the identity sequence.
+    PERFORM setval(seq, max_id)
+    FROM (SELECT pg_get_serial_sequence('ingredients', 'id'), (SELECT max(id) FROM ingredients)
+          UNION ALL
+          SELECT pg_get_serial_sequence('ingredient_aliases', 'id'), (SELECT max(id) FROM ingredient_aliases)) AS t (seq, max_id)
+    JOIN pg_sequences ps ON format('%I.%I', ps.schemaname, ps.sequencename) = t.seq
+    WHERE max_id > coalesce(ps.last_value, 0);
+
     CREATE TEMP TABLE seed_ingredients ({', '.join(COLUMNS)}) ON COMMIT DROP;
     INSERT INTO seed_ingredients ({target_cols}) VALUES
 {values(ingredient_rows, col_types)};
@@ -129,6 +146,12 @@ BEGIN
     JOIN seed_ingredients s ON s.name = v.name
     JOIN ingredients i ON lower(i.name) = lower(v.name)
     ON CONFLICT (ingredient_id, unit) DO NOTHING;
+
+    IF EXISTS (SELECT 1 FROM ingredient_aliases a JOIN ingredients i ON lower(i.name) = lower(a.alias)) THEN
+        RAISE EXCEPTION 'an ingredient alias equals an ingredient name';
+    END IF;
+    ALTER TABLE ingredients ENABLE TRIGGER ingredients_alias_collision;
+    ALTER TABLE ingredient_aliases ENABLE TRIGGER ingredient_aliases_name_collision;
 END
 $migration$;
 """
