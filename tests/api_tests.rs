@@ -2754,6 +2754,33 @@ mod search_ratings_nutrition {
         );
         let (_, list) = send(&app, "POST", "/api/v1/recipes/search", &viewer, None).await;
         assert_eq!(list["data"][0]["rating"], expected);
+        let (status, _) = send(
+            &app,
+            "PUT",
+            &uri,
+            &owner,
+            Some(serde_json::json!({ "rating": 1 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "lower bound");
+        let (status, _) = send(
+            &app,
+            "PUT",
+            &uri,
+            &owner,
+            Some(serde_json::json!({ "rating": 1.75 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, list) = send(&app, "POST", "/api/v1/recipes/search", &viewer, None).await;
+        assert_eq!(
+            list["data"][0]["rating"],
+            serde_json::json!([
+                { "user": owner_id, "rating": 1.75 },
+                { "user": viewer_id, "rating": 2.0 },
+            ]),
+            "previews carry quarter ratings too"
+        );
 
         let (status, json) = send(&app, "DELETE", &uri, &owner, None).await;
         assert_eq!(status, StatusCode::NO_CONTENT);

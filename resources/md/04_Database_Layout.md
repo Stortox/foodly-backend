@@ -660,7 +660,9 @@ src/db/migrations/
 ├── 008_default_favorites.sql     -- data_migrations; one-off: "Favoriten" for users without categories
 ├── 009_recipe_nutrition.sql      -- ALTER: recipes.nutrition JSONB
 │   …
-└── 014_ingredient_catalog.sql    -- ALTER ingredients (plural, category, …), ingredient_aliases, ingredient_unit_weights
+├── 014_ingredient_catalog.sql    -- ALTER ingredients (plural, category, …), ingredient_aliases, ingredient_unit_weights
+├── 015_ingredient_starter_list.sql -- generated starter list of catalog ingredients
+└── 016_rating_quarters.sql       -- user_ratings.rating (1–5) → rating_quarters (4–20), values × 4, once
 ```
 
 CHECK constraints that may change later (e.g. the ingredient category list in 014) are dropped and re-added on every

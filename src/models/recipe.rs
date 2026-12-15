@@ -321,7 +321,7 @@ pub enum Order {
 }
 
 #[cfg(test)]
-mod rating_tests {
+mod tests {
     use super::rating_to_quarters;
 
     #[test]

@@ -760,6 +760,7 @@ Set or update the current user's rating for a recipe. Requires at least `viewer`
 **Errors:**
 - `403 Forbidden` — user is not owner/editor/viewer.
 - `404 Not Found` — recipe does not exist.
+- `400 Bad Request` — body is not valid JSON (this includes a number literal beyond the `f64` range, e.g. `1e400`).
 - `422 Unprocessable` — `rating` outside 1–5, not a multiple of 0.25, or not a number.
 
 ---
