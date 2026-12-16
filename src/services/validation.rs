@@ -73,9 +73,31 @@ pub fn normalize_tag(raw: &str) -> String {
 ///    unless its capital has several characters (`ß`): `5 minuten` → `5 Minuten`, `(vegan)` →
 ///    `(Vegan)`, `5min` stays.
 ///
-/// Curated tags (with an icon) keep the admin's name and never pass through here.
+/// Curated tags (with an icon) keep the admin's name and never pass through here. Step 2 follows
+/// [`TAG_ACRONYM_RULE`].
 #[must_use]
 pub fn canonical_tag_name(raw: &str) -> String {
+    canonical_tag_name_with(raw, TAG_ACRONYM_RULE)
+}
+
+/// Which words step 2 of [`canonical_tag_name`] keeps in capitals. The rule is an open owner
+/// decision (#714), hence one switch; [`with_acronyms`] follows it by itself because it only
+/// takes over words the canonical form kept.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub enum AcronymRule {
+    /// No exception: every word lowercase (abbreviations only through curated tags).
+    None,
+    /// Words of 2 to 4 capitals stay, unless the whole name is shouted (`LOW CARB`).
+    Mixed,
+    /// Words of 2 to 4 capitals always stay (`LOW CARB` stays).
+    Literal,
+}
+
+/// The rule in force, see [`AcronymRule`].
+pub const TAG_ACRONYM_RULE: AcronymRule = AcronymRule::Mixed;
+
+fn canonical_tag_name_with(raw: &str, rule: AcronymRule) -> String {
     let normalized = normalize_tag(raw);
     let words: Vec<&str> = normalized.split(' ').collect();
     // Words of a single letter do not count: step 3 may capitalize them (`x BBQ` → `X BBQ`), and
@@ -88,7 +110,12 @@ pub fn canonical_tag_name(raw: &str) -> String {
     let lowered = words
         .iter()
         .map(|&word| {
-            if !shouted && is_acronym(word) {
+            let keep = match rule {
+                AcronymRule::None => false,
+                AcronymRule::Mixed => !shouted && is_acronym(word),
+                AcronymRule::Literal => is_acronym(word),
+            };
+            if keep {
                 word.to_owned()
             } else {
                 word.to_lowercase()
@@ -258,6 +285,35 @@ mod tests {
         }
         assert_eq!(canonical_tag_name("   "), "");
         assert_eq!(canonical_tag_name("#"), "");
+    }
+
+    #[test]
+    fn other_acronym_rules() {
+        for (raw, none, literal) in [
+            ("LOW CARB", "Low carb", "LOW CARB"),
+            ("BBQ sauce", "Bbq sauce", "BBQ sauce"),
+            ("SÜSS", "Süss", "SÜSS"),
+            ("x BBQ", "X bbq", "X BBQ"),
+            ("vegan", "Vegan", "Vegan"),
+        ] {
+            assert_eq!(
+                canonical_tag_name_with(raw, AcronymRule::None),
+                none,
+                "{raw:?}"
+            );
+            assert_eq!(
+                canonical_tag_name_with(raw, AcronymRule::Literal),
+                literal,
+                "{raw:?}"
+            );
+            for (rule, out) in [(AcronymRule::None, none), (AcronymRule::Literal, literal)] {
+                assert_eq!(
+                    canonical_tag_name_with(out, rule),
+                    out,
+                    "idempotent {out:?}"
+                );
+            }
+        }
     }
 
     #[test]
