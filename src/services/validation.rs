@@ -67,27 +67,28 @@ pub fn normalize_tag(raw: &str) -> String {
 /// 1. [`normalize_tag`].
 /// 2. Every word lowercase, except a word of 2 to 4 letters written all in capitals (`BBQ`, `XXL`).
 ///    Words are separated by spaces (`LOW-CARB` is one word); a word with anything but letters is
-///    never kept (`5MIN` → `5min`). Not when every word with letters of a longer name is in
-///    capitals: that is shouting (`LOW CARB` → `Low carb`, while `SÜSS` and `BBQ sauce` stay).
-/// 3. The first letter that starts a word part (not right after a letter or digit) uppercase:
-///    `5 minuten` → `5 Minuten`, `(vegan)` → `(Vegan)`, `5min` stays.
+///    never kept (`5MIN` → `5min`). Not when every word of 2 or more letters of a longer name is
+///    in capitals: that is shouting (`LOW CARB` → `Low carb`, while `SÜSS` and `BBQ sauce` stay).
+/// 3. The first letter that starts a word part (not right after a letter or digit) uppercase,
+///    unless its capital has several characters (`ß`): `5 minuten` → `5 Minuten`, `(vegan)` →
+///    `(Vegan)`, `5min` stays.
 ///
 /// Curated tags (with an icon) keep the admin's name and never pass through here.
 #[must_use]
 pub fn canonical_tag_name(raw: &str) -> String {
     let normalized = normalize_tag(raw);
     let words: Vec<&str> = normalized.split(' ').collect();
-    let all_caps = |word: &str| word.chars().all(|c| c.is_alphabetic() && c.is_uppercase());
+    // Words of a single letter do not count: step 3 may capitalize them (`x BBQ` → `X BBQ`), and
+    // the result must stay as it is when canonicalized again.
     let lettered: Vec<&&str> = words
         .iter()
-        .filter(|w| w.chars().any(char::is_alphabetic))
+        .filter(|w| w.chars().filter(|c| c.is_alphabetic()).count() >= 2)
         .collect();
     let shouted = lettered.len() > 1 && lettered.iter().all(|w| !w.chars().any(char::is_lowercase));
     let lowered = words
         .iter()
         .map(|&word| {
-            let acronym = !shouted && (2..=4).contains(&word.chars().count()) && all_caps(word);
-            if acronym {
+            if !shouted && is_acronym(word) {
                 word.to_owned()
             } else {
                 word.to_lowercase()
@@ -99,7 +100,10 @@ pub fn canonical_tag_name(raw: &str) -> String {
     // `5 minuten` → `5 Minuten`, `(vegan)` → `(Vegan)`).
     let mut previous = None::<char>;
     let first = lowered.char_indices().find(|&(_, c)| {
-        let starts = c.is_alphabetic() && !previous.is_some_and(char::is_alphanumeric);
+        // A capital of several characters (`ß` → `SS`) would not survive a second pass.
+        let starts = c.is_alphabetic()
+            && !previous.is_some_and(char::is_alphanumeric)
+            && c.to_uppercase().count() == 1;
         previous = Some(c);
         starts
     });
@@ -110,6 +114,35 @@ pub fn canonical_tag_name(raw: &str) -> String {
         }
         None => lowered,
     }
+}
+
+/// A word kept in capitals by [`canonical_tag_name`]: 2 to 4 letters, all uppercase.
+fn is_acronym(word: &str) -> bool {
+    (2..=4).contains(&word.chars().count())
+        && word.chars().all(|c| c.is_alphabetic() && c.is_uppercase())
+}
+
+/// `existing` with the abbreviations of `canonical` (Foodly-FE #714: the abbreviation form always
+/// wins, whoever saved first): where both have the same words apart from case, a word that is an
+/// abbreviation in `canonical` (`BBQ`) replaces the one in `existing` (`Bbq`). Anything else keeps
+/// `existing` as it is, so `"bbq"` never lowers an existing `"BBQ"`.
+#[must_use]
+pub fn with_acronyms(existing: &str, canonical: &str) -> String {
+    let old: Vec<&str> = existing.split(' ').collect();
+    let new: Vec<&str> = canonical.split(' ').collect();
+    if old.len() != new.len()
+        || old
+            .iter()
+            .zip(&new)
+            .any(|(o, n)| o.to_lowercase() != n.to_lowercase())
+    {
+        return existing.to_owned();
+    }
+    old.iter()
+        .zip(&new)
+        .map(|(&o, &n)| if is_acronym(n) { n } else { o })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Minimum length of a password in bytes (register and password change).
@@ -209,6 +242,9 @@ mod tests {
             ("BBQ & Grill", "BBQ & grill"),
             ("5 minuten", "5 Minuten"),
             ("(vegan)", "(Vegan)"),
+            ("x BBQ", "X BBQ"),
+            ("3 x BBQ", "3 X BBQ"),
+            ("ßa", "ßa"),
             ("#meal  PREP", "Meal PREP"),
             ("A", "A"),
             ("Ab", "Ab"),
@@ -222,6 +258,19 @@ mod tests {
         }
         assert_eq!(canonical_tag_name("   "), "");
         assert_eq!(canonical_tag_name("#"), "");
+    }
+
+    #[test]
+    fn acronyms_win_over_existing_spellings() {
+        assert_eq!(with_acronyms("Bbq", "BBQ"), "BBQ");
+        assert_eq!(with_acronyms("BBQ", "Bbq"), "BBQ");
+        assert_eq!(with_acronyms("Bbq sauce", "BBQ sauce"), "BBQ sauce");
+        assert_eq!(with_acronyms("Grill xxl", "Grill XXL"), "Grill XXL");
+        assert_eq!(with_acronyms("Süss", "SÜSS"), "SÜSS");
+        // Shouting gives no abbreviations, other words are no match.
+        assert_eq!(with_acronyms("Low carb", "Low carb"), "Low carb");
+        assert_eq!(with_acronyms("Bbq", "BBQ sauce"), "Bbq");
+        assert_eq!(with_acronyms("Low  Carb", "LOW Carb"), "Low  Carb");
     }
 
     #[test]

@@ -8655,11 +8655,11 @@ mod free_tags {
             .unwrap()
     }
 
-    /// Rerun of 028's one-off on the current data (its claim is taken by the fresh database).
-    async fn rerun_028(state: &AppState) {
+    /// Rerun of 029's one-off on the current data (its claim is taken by the fresh database).
+    async fn rerun_029(state: &AppState) {
         exec_sql(
             state,
-            "DELETE FROM data_migrations WHERE name = '028_canonical_tags'",
+            "DELETE FROM data_migrations WHERE name = '029_canonical_tags'",
         )
         .await;
         foodly_backend::db::run_migrations(&state.pool)
@@ -8707,12 +8707,69 @@ mod free_tags {
         );
     }
 
-    /// 028 on data from before it: tags without an icon are renamed to the
+    /// The abbreviation form always wins (#714 clarification), in either order
+    /// of saves; curated tags are never renamed.
+    #[tokio::test]
+    async fn abbreviation_form_wins_in_both_orders() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (token, _) = register_test_user(&app, "A", "a@example.com", "password123").await;
+        let (other, _) = register_test_user(&app, "B", "b@example.com", "password123").await;
+        let first = create_test_recipe(&app, &token, "R").await["id"]
+            .as_i64()
+            .unwrap();
+        let second = create_test_recipe(&app, &other, "S").await["id"]
+            .as_i64()
+            .unwrap();
+        exec_sql(
+            &state,
+            "INSERT INTO tags (id, svg) VALUES ('Xxl grill', 'abc')",
+        )
+        .await;
+
+        // "bbq" first: the tag is "Bbq"; "BBQ" later renames it for every recipe.
+        let (_, json) = save(&app, &token, first, &["bbq", "bbq sauce"]).await;
+        assert_eq!(json["tags"], serde_json::json!(["Bbq", "Bbq sauce"]));
+        let before = sync_version(&app, &token, first).await;
+        let (status, json) = save(&app, &other, second, &["BBQ", "BBQ sauce", "XXL grill"]).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(
+            json["tags"],
+            serde_json::json!(["BBQ", "BBQ sauce", "Xxl grill"])
+        );
+        assert_eq!(
+            get_recipe_json(&app, &token, first).await["tags"],
+            serde_json::json!(["BBQ", "BBQ sauce"])
+        );
+        assert!(sync_version(&app, &token, first).await > before);
+
+        // "bbq" afterwards keeps "BBQ".
+        let (_, json) = save(&app, &token, first, &["bbq", "Bbq sauce"]).await;
+        assert_eq!(json["tags"], serde_json::json!(["BBQ", "BBQ sauce"]));
+        // Both spellings in one payload, the lowercase one first: one tag in capitals.
+        let (_, json) = save(&app, &token, first, &["grill gut", "GRILL gut", "Ok"]).await;
+        assert_eq!(json["tags"], serde_json::json!(["Grill gut", "Ok"]));
+        let (_, json) = save(&app, &token, first, &["vom bbq grill", "vom BBQ grill"]).await;
+        assert_eq!(json["tags"], serde_json::json!(["Vom BBQ grill"]));
+        assert_eq!(
+            tag_ids(&state).await,
+            [
+                "BBQ",
+                "BBQ sauce",
+                "Grill gut",
+                "Ok",
+                "Vom BBQ grill",
+                "Xxl grill"
+            ]
+        );
+    }
+
+    /// 029 on data from before it: tags without an icon are renamed to the
     /// canonical spelling, spellings that become one tag merge (positions
     /// kept), curated tags keep their name, the recipes' sync version moves,
     /// `updatedAt` does not, and a second run changes nothing.
     #[tokio::test]
-    async fn migration_028_canonicalizes_existing_tags() {
+    async fn migration_029_canonicalizes_existing_tags() {
         let state = test_state().await;
         let app = app(state.clone());
         let (token, _) = register_test_user(&app, "A", "a@example.com", "password123").await;
@@ -8736,10 +8793,12 @@ mod free_tags {
                 "DROP INDEX tags_lower_id_key; \
                  INSERT INTO tags (id, svg) VALUES ('low Carb', NULL), ('LOW  CARB', NULL), \
                      ('vegan', NULL), ('BBQ & Grill', 'abc'), ('bbq  &  grill', NULL), \
-                     ('Suppe', NULL), ('äpfel', NULL), ('ÄPFEL', NULL); \
+                     ('Suppe', NULL), ('äpfel', NULL), ('ÄPFEL', NULL), \
+                     ('bbq  sauce', NULL), ('BBQ sauce', NULL); \
                  INSERT INTO recipe_tags (recipe_id, tag_id, position) VALUES \
                      ({r1}, 'Suppe', 0), ({r1}, 'low Carb', 1), ({r1}, 'vegan', 2), \
-                     ({r2}, 'LOW  CARB', 0), ({r2}, 'bbq  &  grill', 1), \
+                     ({r2}, 'LOW  CARB', 0), ({r2}, 'bbq  &  grill', 1), ({r2}, 'low Carb', 3), \
+                     ({r2}, 'bbq  sauce', 2), ({r2}, 'BBQ sauce', 4), \
                      ({r3}, 'äpfel', 0), ({r3}, 'ÄPFEL', 1)"
             ),
         )
@@ -8755,15 +8814,26 @@ mod free_tags {
             v
         };
 
-        rerun_028(&state).await;
+        rerun_029(&state).await;
 
         assert_eq!(
             tag_ids(&state).await,
-            ["BBQ & Grill", "Low carb", "Suppe", "Vegan", "Äpfel"]
+            [
+                "BBQ & Grill",
+                "BBQ sauce",
+                "Low carb",
+                "Suppe",
+                "Vegan",
+                "Äpfel"
+            ]
         );
         for (r, tags) in [
             (r1, serde_json::json!(["Suppe", "Low carb", "Vegan"])),
-            (r2, serde_json::json!(["Low carb", "BBQ & Grill"])),
+            // "low Carb" (winner, 3) and "LOW  CARB" (0) on one recipe: the smaller position.
+            (
+                r2,
+                serde_json::json!(["Low carb", "BBQ & Grill", "BBQ sauce"]),
+            ),
             (r3, serde_json::json!(["Äpfel"])),
         ] {
             assert_eq!(get_recipe_json(&app, &token, r).await["tags"], tags, "{r}");
@@ -8791,10 +8861,17 @@ mod free_tags {
         foodly_backend::db::run_migrations(&state.pool)
             .await
             .unwrap();
-        rerun_028(&state).await;
+        rerun_029(&state).await;
         assert_eq!(
             tag_ids(&state).await,
-            ["BBQ & Grill", "Low carb", "Suppe", "Vegan", "Äpfel"]
+            [
+                "BBQ & Grill",
+                "BBQ sauce",
+                "Low carb",
+                "Suppe",
+                "Vegan",
+                "Äpfel"
+            ]
         );
         for (r, version) in [r1, r2, r3].into_iter().zip(versions) {
             assert_eq!(sync_version(&app, &token, r).await, version, "{r}");
