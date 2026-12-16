@@ -229,6 +229,41 @@ Revoke **all** refresh tokens for the authenticated user. Requires authenticatio
 
 ---
 
+### `POST /api/v1/auth/password`
+
+Change the password of the authenticated user. Requires authentication (Bearer access token).
+
+**Request:**
+```json
+{
+  "currentPassword": "password123",
+  "newPassword": "new-password456"
+}
+```
+
+**Response `200 OK`:** a new session, same shape as [`login`](#post-apiv1authlogin) (`user`, `accessToken`,
+`refreshToken`).
+
+In one transaction the new password is stored (argon2id) and **all** refresh tokens of the user are deleted,
+including the caller's, so every other device is signed out (their access tokens run out as usual); the caller
+continues with the returned token pair. A refresh that is in progress at that moment cannot keep a session alive:
+the change waits for it and then deletes its successor as well. (A login that checked the old password in the same moment can still
+complete; that window is milliseconds wide.) Of two concurrent changes with the same current
+password only the first succeeds, the second gets `403 PASSWORD_INVALID`.
+
+Rate limited **per user** with the login budget (`RATE_LIMIT_PER_SECOND`/`RATE_LIMIT_BURST_SIZE`, default burst 5,
+then one every 12 s; off with `RATE_LIMIT_MODE=disabled`), so a stolen access token cannot be used to guess the
+current password.
+
+**Errors:**
+- `403 Forbidden` with `code: "PASSWORD_INVALID"` — `currentPassword` is wrong. Nothing is changed. (403, as for the
+  email change, so clients do not mistake it for an expired token and refresh or sign out.)
+- `401 Unauthorized` with `code: "UNAUTHORIZED"` — missing or invalid access token.
+- `422 Unprocessable` — `newPassword` shorter than 8 characters or equal to `currentPassword`.
+- `429 TOO_MANY_REQUESTS` — rate limit.
+
+---
+
 ## Current User
 
 ### `GET /api/v1/users/me`
@@ -316,7 +351,8 @@ The upload is also registered in the `images` table (`owner_id` = the user), so 
 It counts against the storage quota (the bytes of a previous picture that will be deleted count as free, so a swap
 works at the quota) and is rate limited like `POST /images`. The previous picture (image row and file)
 is deleted unless it is still in use: another user's profile picture, a recipe image, or an image someone else owns or
-uploaded too.
+uploaded too. A previous picture kept only because someone else uploaded it too is then removed by the orphan
+cleanup once the grace period has passed (see `POST /api/v1/images`).
 
 **Response `200 OK`:**
 ```json
@@ -459,7 +495,7 @@ Search and list recipes accessible to the authenticated user (owned + shared as 
   }
 }
 ```
-*(All fields are optional. Filters use strict AND logic where arrays are provided. The ID/string filter arrays (`categories`, `tags`, `ingredients`) accept at most **100** entries; the enum filter arrays (`accessRights`, `shareStates`) accept at most **10** entries (duplicates are deduped and there are only three variants each). Requests exceeding a cap are rejected with `422 Unprocessable` (`"categories accepts at most 100 entries"`, `"accessRights accepts at most 10 entries"`, etc.). `group` (a group id) keeps only recipes that **every person of the group** — its owner and all members — can access as owner, editor, or viewer ("recipes of the group", see [Groups](#groups)); it combines with all other filters and sorts, and `total` counts with it. A group the requesting user cannot see (neither owner nor member, or unknown) is rejected with `404 Not Found`. Sort fields are case-sensitive; the snake_case spellings `work_time`, `total_time`, `created_at` and `updated_at` are accepted as aliases of `workTime`, `totalTime`, `createdAt` and `updatedAt`. Every sort ends with `id ASC` as tie-breaker, so paging never repeats or skips a recipe. `rating` sorts by the average of all ratings; recipes without a rating come last in **both** directions.)*
+*(All fields are optional. Filters use strict AND logic where arrays are provided. The ID/string filter arrays (`categories`, `tags`, `ingredients`) accept at most **100** entries; the enum filter arrays (`accessRights`, `shareStates`) accept at most **10** entries (duplicates are deduped and there are only three variants each). Requests exceeding a cap are rejected with `422 Unprocessable` (`"categories accepts at most 100 entries"`, `"accessRights accepts at most 10 entries"`, etc.). `group` (a group id) keeps only recipes that **every person of the group** — its owner and all members — can access as owner, editor, or viewer ("recipes of the group", see [Groups](#groups)); it combines with all other filters and sorts, and `total` counts with it. A group the requesting user cannot see (neither owner nor member, or unknown) is rejected with `404 Not Found`. Sort fields are case-sensitive; the snake_case spellings `work_time`, `total_time`, `created_at` and `updated_at` are accepted as aliases of `workTime`, `totalTime`, `createdAt` and `updatedAt`. Every sort ends with `id ASC` as tie-breaker, so paging never repeats or skips a recipe. `rating` sorts by the average of all ratings (quarter steps count); recipes without a rating come last in **both** directions.)*
 
 **Response `200 OK`:**
 ```json
@@ -473,7 +509,7 @@ Search and list recipes accessible to the authenticated user (owned + shared as 
       "name": "Spaghetti Bolognese",
       "tags": ["Hauptgericht", "Italienisch"],
       "source": "https://example.com/bolognese",
-      "rating": [{ "user": 1, "rating": 5 }, { "user": 3, "rating": 4 }],
+      "rating": [{ "user": 1, "rating": 5.0 }, { "user": 3, "rating": 4.25 }],
       "time": "45 min",
       "workMinutes": 20,
       "overallMinutes": 45,
@@ -517,7 +553,7 @@ Get a single recipe with **full data** including sections, ingredients, steps, n
   "name": "Spaghetti Bolognese",
   "tags": ["Hauptgericht", "Italienisch"],
   "source": "https://example.com/bolognese",
-  "rating": [{ "user": 1, "rating": 5 }, { "user": 3, "rating": 4 }],
+  "rating": [{ "user": 1, "rating": 5.0 }, { "user": 3, "rating": 4.25 }],
   "time": "45 min",
   "workMinutes": 20,
   "overallMinutes": 45,
@@ -637,6 +673,14 @@ Create a new recipe. The authenticated user becomes the `owner`.
 > 200 ingredients summed across all sections; at most 100 sections, 100 notes and 100 tags of at most
 > 200 characters each.
 
+> **Free tags** (create, update and copy): unknown tags are created, there is no `POST /tags`. Each entry is
+> normalized first (trimmed, inner whitespace collapsed to one space, one leading `#` removed) and matched
+> **case-insensitively**: `" meal  prep"`, `"#Meal Prep"` and `"MEAL PREP"` all store the existing id
+> `"Meal Prep"` in its existing spelling (the first spelling saved, or the curated one, wins). Spellings of the same
+> tag within one payload collapse to one entry. An entry that matches an existing tag as sent (case-insensitively) keeps
+> that tag even if it is not in normalized form (tags from before free tags, e.g. `"Low  Carb"`). `422` for an entry that is empty after normalizing, or a new tag
+> longer than **40** characters (existing longer tags stay usable).
+
 ---
 
 ### `PUT /api/v1/recipes/:id`
@@ -644,13 +688,21 @@ Create a new recipe. The authenticated user becomes the `owner`.
 Full update of a recipe. Replaces the entire recipe content. Requires `owner` or `editor` role.
 
 **Request:** *(same shape as `POST /recipes`, all fields required — except `nutrition`: if the field is missing the
-stored value stays, `null` clears it.)*
+stored value stays, `null` clears it.)* Plus an optional field:
 
-**Response `200 OK`:** *(full recipe object)*
+| Field           | Type                  | Notes                                                                                   |
+|-----------------|-----------------------|-----------------------------------------------------------------------------------------|
+| `baseUpdatedAt` | `string` (RFC 3339)   | The recipe's `updatedAt` as the client last received it. If set and the recipe has been changed since, the update is rejected with `409 STALE_RECIPE` and nothing is written. Compared as a timestamp (any offset, microsecond precision), so the `updatedAt` from a response sent back unchanged always matches. If absent, the last write wins (older clients). Ignored by `POST /recipes` and `POST /recipes/:id/copy`. |
+
+**Response `200 OK`:** *(full recipe object, with the new `updatedAt`)*
 
 **Errors:**
+- `400 Bad Request` — `baseUpdatedAt` is not an RFC 3339 timestamp string (code `BAD_REQUEST`; `null` counts as absent).
 - `403 Forbidden` — user is viewer or has no access.
 - `404 Not Found` — recipe does not exist.
+- `409 Conflict` — code `STALE_RECIPE`: `baseUpdatedAt` differs from the recipe's current `updatedAt` (someone
+  saved in between). Checked after 403/404, under a row lock, so of two concurrent saves with the same base only
+  one succeeds. The client should reload the recipe and let the user redo or merge the change.
 - `422 Unprocessable` — validation failure (empty name, negative `nutrition` value, an image the caller may not
   use — see `POST /recipes`, etc.).
 
@@ -670,19 +722,29 @@ Delete a recipe. Requires `owner` role.
 
 ### `POST /api/v1/recipes/:id/copy`
 
-Create a personal copy of a recipe. The authenticated user becomes the owner of the copy; `editors` and `viewers` are empty on the new copy; `nutrition` is copied, ratings are not. Requires at least `viewer` access on the source recipe.
+Create a personal copy of a recipe. The authenticated user becomes the owner of the copy; `editors` and `viewers` are empty on the new copy; ratings, personal notes (`/notes/me`) and category assignments are not copied. Requires at least `viewer` access on the source recipe.
 
-**Request:** *(empty body)*
+**Request:** one of
+- *(empty body, with or without `Content-Type`)* — copies the source 1:1 (incl. `nutrition` and images) and appends ` (Copy)` to the name.
+- *(same shape as `POST /recipes`)* — creates the recipe from the body as is (name without suffix), e.g. the
+  source edited in the client before saving. Validation and field limits as for `POST /recipes`; the body may
+  reuse the source recipe's images, any other foreign image is `422`.
 
 **Response `200 OK`:** *(full recipe object of the new copy)*
+
+**Errors:**
+- `400 Bad Request` — body is not valid JSON.
+- `403 Forbidden` — no read access to the source recipe (checked before the body).
+- `404 Not Found` — source recipe does not exist.
+- `422 Unprocessable` — body fails validation (missing or empty name, image the caller may not use, etc.).
 
 ---
 
 ## Recipe Sharing
 
-Managing who can view/edit a recipe. Only the `owner` may change permissions (editors cannot share).
+Managing who can view/edit a recipe. Only the `owner` may change permissions (editors cannot share). Editors and viewers can only remove **themselves** ([`DELETE /members/me`](#delete-apiv1recipesidmembersme)). The owner can hand the recipe to one of its editors ([`PUT /owner`](#put-apiv1recipesidowner)).
 
-Both endpoints replace **one** list and return **both** lists, because the two lists exclude each other: a user put into one list is removed from the other. A user who switches roles keeps their access date (`added_at`, exposed as `myAccessSince`); a user who stays in a list keeps theirs; a newly added user gets the current time. Duplicate ids are collapsed. Sharing does **not** change the recipe's `updatedAt`.
+The two list endpoints (`PUT /editors`, `PUT /viewers`) replace **one** list and return **both** lists, because the two lists exclude each other: a user put into one list is removed from the other. A user who switches roles keeps their access date (`added_at`, exposed as `myAccessSince`); a user who stays in a list keeps theirs; a newly added user gets the current time. Duplicate ids are collapsed. Sharing does **not** change the recipe's `updatedAt`.
 
 ### `PUT /api/v1/recipes/:id/editors`
 
@@ -731,6 +793,45 @@ Set the viewer list for a recipe (replaces the current list). Same rules, respon
 
 ---
 
+### `DELETE /api/v1/recipes/:id/members/me`
+
+An editor or viewer removes themselves from the recipe's share (they were not asked when it was shared). Afterwards the recipe no longer shows up for them in `GET /recipes`, `POST /recipes/search` or `GET /recipes/:id` (`403`), exactly as if the owner had removed them. Their personal note, rating and comments on the recipe stay stored, as when the owner removes them: ratings and comments remain visible to the others, the note becomes visible to them again if the recipe is shared with them again. Does not change the recipe's `updatedAt`.
+
+**Response `204 No Content`**
+
+**Errors:**
+- `404 Not Found` — recipe does not exist, or the user is neither editor nor viewer (also when calling it a second time). Unlike other recipe routes, a recipe that exists but is not shared with the user also answers `404`, not `403`.
+- `409 Conflict` — user is the owner (an owner can only delete the recipe).
+
+---
+
+### `PUT /api/v1/recipes/:id/owner`
+
+The owner transfers the recipe to one of its **direct editors** (only editors from `editors`; group roles do not exist yet). In one transaction:
+
+- `owner` becomes the target user, who is removed from `editors`.
+- The previous owner becomes an editor with a new access date (`added_at` = now, exposed to them as `myAccessSince`).
+
+Everything else stays as it is: the other editors and viewers (with their access dates), ratings, comments, personal notes, the main image and gallery images (including images uploaded by others; the new owner can save the recipe with them unchanged). Categories are per user: the previous owner keeps their category assignments, the new owner gets none. Does not change the recipe's `updatedAt`.
+
+For the new owner `myAccessSince` follows the owner rule (equals `createdAt`), so their former editor access date is not kept.
+
+**Request:**
+```json
+{
+  "userId": 2
+}
+```
+
+**Response `200 OK`:** the updated recipe, exactly as [`GET /recipes/:id`](#get-apiv1recipesid) returns it to the caller, who is now an editor.
+
+**Errors:**
+- `403 Forbidden` — user is not the owner (also for editors and viewers of the recipe).
+- `404 Not Found` — recipe does not exist.
+- `422 Unprocessable` — `userId` is the owner themselves, or not a direct editor of the recipe (a viewer, a user without access, or an unknown id).
+
+---
+
 ## Ratings
 
 Ratings are embedded inside the recipe object on read (`rating[]` in preview and detail). These endpoints manage the current user's own rating on a recipe. Rating does not change the recipe's `updatedAt`.
@@ -742,24 +843,26 @@ Set or update the current user's rating for a recipe. Requires at least `viewer`
 **Request:**
 ```json
 {
-  "rating": 4
+  "rating": 4.25
 }
 ```
 
-> `rating` is an integer 1–5.
+> `rating` is a JSON number from 1 to 5 in steps of 0.25 (`1`, `1.25`, … `4.75`, `5`). Whole numbers such as `4` stay
+> valid. Anything else (e.g. `4.3`, `0.75`, `5.25`) or a non-number (e.g. the string `"4,25"`) is rejected.
 
 **Response `200 OK`:**
 ```json
 {
   "user": 1,
-  "rating": 4
+  "rating": 4.25
 }
 ```
 
 **Errors:**
 - `403 Forbidden` — user is not owner/editor/viewer.
 - `404 Not Found` — recipe does not exist.
-- `422 Unprocessable` — `rating` outside 1–5 or not an integer.
+- `400 Bad Request` — body is not valid JSON (this includes a number literal beyond the `f64` range, e.g. `1e400`).
+- `422 Unprocessable` — `rating` outside 1–5, not a multiple of 0.25, or not a number.
 
 ---
 
@@ -982,7 +1085,9 @@ Reorder all categories at once. Expects the full list of category IDs in the des
 
 Groups are user-curated lists of users, used for quick bulk-assignment when sharing recipes. A group has a single `owner` (its creator); `members` never contains the owner. A group grants **no** access by itself: sharing via a group adds its people individually to the recipe's `editors`/`viewers`. The "recipes of a group" are the recipes shared with **every** person of the group (`filters.group` in [`POST /recipes/search`](#post-apiv1recipessearch)); someone added to the group later does not see older recipes automatically.
 
-Owner and members see a group; only the owner changes or deletes it (`403` for members). Anyone else gets `404`.
+Owner and members see a group; only the owner changes or deletes it (`403` for members). A member can only leave it ([`DELETE /groups/:id/members/me`](#delete-apiv1groupsidmembersme)). Anyone else gets `404`.
+
+Because a group grants no access by itself, **leaving a group changes no recipe rights**: recipes that were shared through the group stay shared with the former member as individual editor/viewer entries. To drop those as well, the user leaves each recipe via [`DELETE /recipes/:id/members/me`](#delete-apiv1recipesidmembersme). No recipe access is derived from group membership; it is only read by the group endpoints and the `filters.group` search filter. After leaving, that filter is computed without the former member.
 
 ### `GET /api/v1/groups`
 
@@ -1067,25 +1172,44 @@ Delete a group. Does **not** affect recipe access — users already added to rec
 
 ---
 
+### `DELETE /api/v1/groups/:id/members/me`
+
+A member leaves the group (they were not asked when added). Afterwards the group is gone from their `GET /groups`, and `GET /groups/:id` and `filters.group` return `404` for them. Recipe access is unchanged (see above).
+
+**Response `204 No Content`**
+
+**Errors:**
+- `404 Not Found` — group does not exist or the user is not a member (also when calling it a second time).
+- `409 Conflict` — user is the owner (an owner can only delete the group).
+
+---
+
 ## Taxonomy & Metadata (Catalogs)
 
 Global, read-only catalogs. The frontend loads these once at startup (`CatalogProvider`). They are not paginated (bounded in size).
 
 ### `GET /api/v1/tags`
 
-List all tags.
+List the tags the user may see: **curated** tags (those with an icon) and tags on recipes the user can see as
+owner, editor or viewer. Tags only on other people's recipes never show, and unused tags without an icon drop
+out of the list.
+
+**Query:** `sort` — `name` (default, by `id`) or `usage` (`ownCount` desc, then `recipeCount` desc, then `id`).
+Any other value: `422 Unprocessable`.
 
 **Response `200 OK`:**
 ```json
 {
   "data": [
-    { "id": "Hauptgericht", "svg": null },
-    { "id": "Vegan", "svg": "vegan" }
+    { "id": "Hauptgericht", "svg": null, "recipeCount": 12, "ownCount": 5 },
+    { "id": "Vegan", "svg": "vegan", "recipeCount": 0, "ownCount": 0 }
   ]
 }
 ```
 
-> `tag.id` **is** the display name (e.g. `"Hauptgericht"`). `svg` is a hash/filename of an optional icon SVG, or `null`.
+> `tag.id` **is** the display name (e.g. `"Hauptgericht"`), unique case-insensitively. `svg` is a hash/filename of an
+> optional icon SVG, or `null`. `recipeCount` counts the recipes with this tag the user can see, `ownCount` the
+> user's own among them. Tags are created by recipe saves (see [`POST /api/v1/recipes`](#post-apiv1recipes)).
 
 ---
 
@@ -1126,6 +1250,12 @@ Images are stored on the server's disk, addressed by content hash. The database 
 ### `POST /api/v1/images`
 
 Upload an image. **Requires authentication** (`Authorization: Bearer <token>`). The uploader is recorded as `owner_id`. Body is the raw image binary (`Content-Type: image/jpeg`, `image/png`, or `image/webp`) — not multipart. The format is detected from magic bytes, not the request header; SVG, HTML and anything else is `422`. Max body size: 8 MiB.
+
+Images live only while a recipe (main or gallery image) or a profile picture references them. An unreferenced
+image is deleted by the server's hourly cleanup once `IMAGE_ORPHAN_GRACE_HOURS` (default 24) have passed since
+its last upload and since a recipe or profile picture last dropped it. Re-uploading the bytes restarts the
+clock, so a client holding an image id longer than that (e.g. an old offline save) should re-upload before
+saving; a recipe save with a deleted image id gets `422`. Details: `04_Database_Layout.md`, `images`.
 
 **Response `201 Created`** for a new image, **`200 OK`** when re-uploading identical
 bytes (the content hash already exists, so the existing row is returned — the upload
@@ -1176,7 +1306,7 @@ Delete an image by its content hash from both the database and the server's disk
 
 **Requires authentication** and the caller must be the uploader (owner). Non-owners receive `404` — the existence of someone else's image is never revealed (`404` rather than `403` is intentional).
 
-If the image is still referenced (a user's profile picture, a recipe main image, or a recipe gallery image), the image is kept: the row (including `owner_id`), the file, and the references stay untouched, so the owner can retry the delete once the last reference is gone.
+If the image is still referenced (a user's profile picture, a recipe main image, or a recipe gallery image), the image is kept: the row (including `owner_id`), the file, and the references stay untouched. Once the last reference is gone, the orphan cleanup deletes it after the grace period (see `POST /api/v1/images`); the owner may also retry the delete.
 
 **Response `204 No Content`**
 
@@ -1315,7 +1445,7 @@ server → client (event):    { type: string, payload?: unknown }   // no id
 | `recipes.list`     | request      | List accessible recipes (preview data)                                              |
 | `recipes.get`      | request      | Get full recipe by ID                                                               |
 | `categories.list`  | request      | List user's categories                                                              |
-| `tags.list`        | request      | List all tags                                                                       |
+| `tags.list`        | request      | List visible tags                                                                   |
 | `ingredients.list` | request      | List ingredient catalog                                                             |
 | `users.list`       | request      | List all users (for catalog/invite dropdown, deprecated in favor of `users.search`) |
 | `users.search`     | request      | Search users by name for invite dropdowns                                           |
@@ -1343,6 +1473,8 @@ server → client (event):    { type: string, payload?: unknown }   // no id
 | `CORS_ALLOWED_ORIGINS`  | `http://localhost:5173`     | Comma-separated allowed browser origins.                                    |
 | `IMAGE_STORAGE_PATH`    | *(app default)*             | Root directory for content-addressed image files.                           |
 | `UPLOAD_QUOTA_MB`       | `200`                       | Storage per user for owned images (MiB, > 0); above it uploads get `413`.    |
+| `IMAGE_ORPHAN_GRACE_HOURS` | `24`                     | Unreferenced images younger than this (hours, > 0) are kept by the cleanup. |
+| `IMAGE_CLEANUP`         | *(on)*                      | `off` disables the hourly orphaned-image cleanup (see 04, `images`).        |
 | `DATABASE_URL`          | *(required)*                | PostgreSQL connection string.                                               |
 | `IMPORT_ALLOW_PRIVATE_IPS` | *(empty)*                | Comma-separated IPs the URL import may fetch although non-public (tests only). |
 
@@ -1446,6 +1578,8 @@ CORS_ALLOWED_ORIGINS=https://app.example.com
 | `POST`   | `/api/v1/recipes/:id/copy`            | yes  | Copy recipe to own                               |
 | `PUT`    | `/api/v1/recipes/:id/editors`         | yes  | Set editor list                                  |
 | `PUT`    | `/api/v1/recipes/:id/viewers`         | yes  | Set viewer list                                  |
+| `DELETE` | `/api/v1/recipes/:id/members/me`      | yes  | Leave a recipe share (editor/viewer)             |
+| `PUT`    | `/api/v1/recipes/:id/owner`           | yes  | Transfer ownership to an editor                  |
 | `PUT`    | `/api/v1/recipes/:id/ratings/me`      | yes  | Set own rating                                   |
 | `DELETE` | `/api/v1/recipes/:id/ratings/me`      | yes  | Remove own rating                                |
 | `GET`    | `/api/v1/recipes/:id/notes/me`        | yes  | Own private note                                 |
@@ -1464,7 +1598,8 @@ CORS_ALLOWED_ORIGINS=https://app.example.com
 | `POST`   | `/api/v1/groups`                      | yes  | Create group                                     |
 | `PUT`    | `/api/v1/groups/:id`                  | yes  | Update group                                     |
 | `DELETE` | `/api/v1/groups/:id`                  | yes  | Delete group                                     |
-| `GET`    | `/api/v1/tags`                        | yes  | List all tags                                    |
+| `DELETE` | `/api/v1/groups/:id/members/me`       | yes  | Leave a group (member)                           |
+| `GET`    | `/api/v1/tags`                        | yes  | List visible tags with usage counts              |
 | `GET`    | `/api/v1/tags/:id/icon`               | yes  | Get tag SVG icon                                 |
 | `GET`    | `/api/v1/ingredients`                 | yes  | List ingredient catalog                          |
 | `POST`   | `/api/v1/images`                      | yes  | Upload image (records owner)                     |

@@ -2,6 +2,8 @@ use crate::error::AppError;
 use crate::models::recipe::{
     CreateRecipe, CreateSection, IngredientRef, Nutrition, Recipe, RecipeIngredient, Section,
 };
+use axum::http::StatusCode;
+use chrono::{DateTime, Utc};
 use diesel::prelude::*;
 use diesel::result::OptionalExtension;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
@@ -240,11 +242,111 @@ pub(super) async fn fetch_sections(
     Ok(result)
 }
 
+#[derive(QueryableByName)]
+struct ResolvedTag {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    name: String,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+    id: Option<String>,
+}
+
+/// Looks up each `(raw, normalized)` pair case-insensitively, preferring a tag
+/// that matches the raw entry: tags from before #567 need not be normalized
+/// (`"Low  Carb"`), and a client sending such an id back must keep it.
+async fn lookup_tags(
+    raw: &[String],
+    names: &[String],
+    conn: &mut AsyncPgConnection,
+) -> Result<Vec<ResolvedTag>, AppError> {
+    Ok(diesel::sql_query(
+        "SELECT n.name, t.id \
+         FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS n(raw, name, ord) \
+         LEFT JOIN LATERAL ( \
+             SELECT id FROM tags \
+             WHERE lower(id) IN (lower(n.raw), lower(n.name)) \
+             ORDER BY lower(id) = lower(n.raw) DESC LIMIT 1 \
+         ) t ON true \
+         ORDER BY n.ord",
+    )
+    .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(raw)
+    .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(names)
+    .load(conn)
+    .await?)
+}
+
+/// Maps user-entered tags to tag ids, creating the unknown ones.
+///
+/// Each tag is normalized ([`normalize_tag`]) and matched case-insensitively,
+/// so an existing tag keeps its spelling. Returns the ids in input order
+/// without duplicates. 422 for a tag that is empty after normalizing, or new
+/// and longer than [`MAX_TAG_CHARS`].
+///
+/// [`normalize_tag`]: crate::services::validation::normalize_tag
+/// [`MAX_TAG_CHARS`]: crate::services::validation::MAX_TAG_CHARS
+pub(super) async fn resolve_tags(
+    tags: &[String],
+    conn: &mut AsyncPgConnection,
+) -> Result<Vec<String>, AppError> {
+    use crate::services::validation::{MAX_TAG_CHARS, normalize_tag};
+
+    let names: Vec<String> = tags.iter().map(|t| normalize_tag(t)).collect();
+    if names.iter().any(String::is_empty) {
+        return Err(AppError::Unprocessable("tags cannot be empty".into()));
+    }
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut resolved = lookup_tags(tags, &names, conn).await?;
+    let missing: Vec<String> = resolved
+        .iter()
+        .filter(|r| r.id.is_none())
+        .map(|r| r.name.clone())
+        .collect();
+    if !missing.is_empty() {
+        if missing.iter().any(|m| m.chars().count() > MAX_TAG_CHARS) {
+            return Err(AppError::Unprocessable(format!(
+                "tags must be at most {MAX_TAG_CHARS} characters"
+            )));
+        }
+        // The first spelling in the payload wins; rows go in in a fixed order
+        // so two saves creating the same tags cannot deadlock. ON CONFLICT
+        // covers the unique index on lower(id) when a concurrent save created
+        // the tag first; read committed lets the second lookup see it.
+        diesel::sql_query(
+            "INSERT INTO tags (id) \
+             SELECT name FROM ( \
+                 SELECT DISTINCT ON (lower(name)) name \
+                 FROM unnest($1::text[]) WITH ORDINALITY AS n(name, ord) \
+                 ORDER BY lower(name), ord \
+             ) firsts ORDER BY lower(name) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(&missing)
+        .execute(conn)
+        .await?;
+        resolved = lookup_tags(tags, &names, conn).await?;
+    }
+
+    let mut seen = HashSet::new();
+    let mut ids = Vec::with_capacity(resolved.len());
+    for r in resolved {
+        let id = r
+            .id
+            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("tag {:?} not created", r.name)))?;
+        if seen.insert(id.clone()) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
 pub(super) async fn insert_recipe_tags(
     r_id: i64,
     tags: Vec<String>,
     conn: &mut AsyncPgConnection,
 ) -> Result<(), AppError> {
+    let tags = resolve_tags(&tags, conn).await?;
     if tags.is_empty() {
         return Ok(());
     }
@@ -506,6 +608,49 @@ pub(super) async fn check_can_view(
     }
 }
 
+/// 400 for a `baseUpdatedAt` that is not an RFC 3339 timestamp string.
+pub(super) fn parse_base_updated_at(
+    raw: Option<&serde_json::Value>,
+) -> Result<Option<DateTime<Utc>>, AppError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    raw.as_str()
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .map(|ts| Some(ts.with_timezone(&Utc)))
+        .ok_or_else(|| {
+            AppError::Coded(
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+                format!("baseUpdatedAt is not an RFC 3339 timestamp (got {raw})"),
+            )
+        })
+}
+
+/// Locks the recipe row until the transaction ends and rejects the update with
+/// 409 `STALE_RECIPE` if the recipe changed since `base`. The lock keeps two
+/// concurrent PUTs with the same `base` from both passing the check.
+pub(super) async fn check_not_stale(
+    r_id: i64,
+    base: DateTime<Utc>,
+    conn: &mut AsyncPgConnection,
+) -> Result<(), AppError> {
+    let current: DateTime<Utc> = recipes::table
+        .find(r_id)
+        .select(recipes::updated_at)
+        .for_update()
+        .first(conn)
+        .await?;
+    if current != base {
+        return Err(AppError::Coded(
+            StatusCode::CONFLICT,
+            "STALE_RECIPE",
+            "Recipe was changed in the meantime".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn update_recipe_metadata(
     r_id: i64,
     payload: &CreateRecipe,
@@ -568,5 +713,6 @@ pub(super) fn create_recipe_copy(original: Recipe) -> CreateRecipe {
             })
             .collect(),
         nutrition: Some(original.nutrition),
+        base_updated_at: None,
     }
 }

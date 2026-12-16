@@ -17,7 +17,9 @@
    matches across all pages with the same filters.
 
 3. **Timestamps**: All entities that support creation/update tracking use ISO 8601 UTC strings. `updatedAt` on recipes
-   reflects content changes only — not permission/sharing changes.
+   reflects content changes only — not permission/sharing changes. It is the version token for optimistic
+   concurrency: `PUT /recipes/:id` accepts it back as `baseUpdatedAt` and answers `409 STALE_RECIPE` if the
+   recipe changed since (no extra column; see `02_API_Design.md`).
 
 ---
 
@@ -31,7 +33,7 @@
 | `name`           | `string`       | Display name. Unique is **not** enforced (users are identified by `id`). |
 | `email`          | `string`       | Unique. Used for login.                                                  |
 | `profilePicture` | `Hash \| null` | Content hash of the profile image; `null` if none set.                   |
-| `passwordHash`   | `string`       | *(DB-only, never exposed via API.)*                                      |
+| `passwordHash`   | `string`       | *(DB-only, never exposed via API.)* argon2id; changed via `POST /auth/password`. |
 | `createdAt`      | `timestamp`    | Account creation date.                                                   |
 
 ### Recipe
@@ -45,7 +47,7 @@
 | `name`           | `string`          | Recipe title. May contain `{tagId}` tokens for inline tag rendering.            |
 | `tags`           | `TagId[]`         | Array of tag IDs (= tag names).                                                 |
 | `source`         | `string \| null`  | URL or freetext source attribution.                                             |
-| `rating`         | `{ user: UserId, rating: int }[]` | Every user's rating (1–5), ordered by user id; in previews and full responses. |
+| `rating`         | `{ user: UserId, rating: number }[]` | Every user's rating (1.00–5.00 in 0.25 steps), ordered by user id; in previews and full responses. |
 | `time`           | `string \| null`  | Human-readable time string (may contain `{tagId}` tokens).                      |
 | `workMinutes`    | `int \| null`     | Active working time in minutes (for filtering).                                 |
 | `overallMinutes` | `int \| null`     | Total time including waiting (for filtering).                                   |
@@ -154,10 +156,16 @@ the `name` (so the frontend can render without fetching the catalog).
 
 ### Tag
 
-| Field | Type             | Notes                                                    |
-|-------|------------------|----------------------------------------------------------|
-| `id`  | `TagId` (string) | The tag name **is** the ID (e.g. `"Hauptgericht"`).      |
-| `svg` | `Hash \| null`   | Hash/filename of an optional SVG icon. `null` = no icon. |
+| Field         | Type             | Notes                                                                        |
+|---------------|------------------|------------------------------------------------------------------------------|
+| `id`          | `TagId` (string) | The tag name **is** the ID (e.g. `"Hauptgericht"`), unique case-insensitively. |
+| `svg`         | `Hash \| null`   | Hash/filename of an optional SVG icon. `null` = no icon. A tag with an icon is *curated*. |
+| `recipeCount` | `number`         | API only: recipes with this tag the requesting user can see.                 |
+| `ownCount`    | `number`         | API only: the user's own recipes among them.                                 |
+
+> Tags are free: a recipe save creates unknown tags (normalized, at most 40 characters, see
+> `POST /api/v1/recipes`). The database enforces the case-insensitive identity with a unique index on `lower(id)`
+> (migration 018, which merged colliding spellings into the curated, else the smallest id).
 
 > **Important:** Because `tagId = name`, renaming a tag would break all references. If tags ever become editable, a
 > separate stable `id` and `label` will be needed.
@@ -168,7 +176,7 @@ the `name` (so the frontend can render without fetching the catalog).
 |----------|------------|---------------|
 | `recipe` | `RecipeId` | FK to recipe. |
 | `user`   | `UserId`   | FK to user.   |
-| `rating` | `int`      | 1–5.          |
+| `rating` | `number`   | 1.00–5.00 in 0.25 steps; stored as `rating_quarters` (4–20). |
 
 > Never exposed as a standalone wire type. The frontend sees ratings as `recipe.rating[]` (`{ user, rating }`) and
 > writes its own via `PUT`/`DELETE /recipes/:id/ratings/me`. Ratings do not touch the recipe's `updatedAt`.
@@ -242,7 +250,8 @@ members can read a group; only the owner can modify or delete it.
 > via a group, the frontend expands the group's members and adds them individually to the recipe's `editors`/`viewers`.
 > This means adding someone to a group later does **not** retroactively grant them access to previously-shared recipes.
 > The "recipes of a group" are derived: recipes that every person of the group (owner and members) can access as owner,
-> editor or viewer (`filters.group` in `POST /recipes/search`). Deleting a group leaves recipe access untouched.
+> editor or viewer (`filters.group` in `POST /recipes/search`). Deleting a group leaves recipe access untouched,
+> and so does a member leaving it (`DELETE /groups/:id/members/me`).
 
 ---
 
