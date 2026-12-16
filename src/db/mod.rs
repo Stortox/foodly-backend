@@ -63,6 +63,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/026_recipe_size_decimal.sql"),
     include_str!("migrations/027_meal_plan.sql"),
     include_str!("migrations/028_shopping_lists.sql"),
+    include_str!("migrations/028_canonical_tags.sql"),
 ];
 
 /// Initializes the diesel-async connection pool and applies pending migrations.
@@ -95,5 +96,89 @@ pub async fn run_migrations(pool: &DbPool) -> anyhow::Result<()> {
     for sql in MIGRATIONS {
         conn.batch_execute(sql).await?;
     }
+    canonicalize_tags(&mut conn).await?;
+    Ok(())
+}
+
+/// One-off data part of migration 028 (Foodly-FE #714, claim `028_canonical_tags`): every tag
+/// without an icon gets its [`canonical_tag_name`] spelling, so recipe saves and existing tags
+/// follow the same rule. Tags that become the same tag (same name after [`normalize_tag`], case
+/// ignored) are merged as in 018: the curated one wins, else the smallest id; the losers' recipes
+/// move to the winner and keep their position. Renaming cascades to `recipe_tags` (028), whose
+/// triggers bump the recipes' `sync_version` (025). Done in Rust, not SQL, because SQL
+/// `lower()`/`upper()` follow the database's locale.
+///
+/// [`canonical_tag_name`]: crate::services::validation::canonical_tag_name
+/// [`normalize_tag`]: crate::services::validation::normalize_tag
+pub async fn canonicalize_tags(conn: &mut AsyncPgConnection) -> anyhow::Result<()> {
+    use crate::services::validation::{canonical_tag_name, normalize_tag};
+    use diesel::sql_types::{Bool, Text};
+    use diesel_async::AsyncConnection;
+
+    #[derive(diesel::QueryableByName)]
+    struct Tag {
+        #[diesel(sql_type = Text)]
+        id: String,
+        #[diesel(sql_type = Bool)]
+        curated: bool,
+    }
+
+    conn.transaction::<_, diesel::result::Error, _>(async move |conn| {
+        let claimed = diesel::sql_query(
+            "INSERT INTO data_migrations (name) VALUES ('028_canonical_tags') \
+             ON CONFLICT (name) DO NOTHING",
+        )
+        .execute(conn)
+        .await?;
+        if claimed == 0 {
+            return Ok(());
+        }
+        // Winners first within each group: curated, then the smallest id.
+        let tags: Vec<Tag> = diesel::sql_query(
+            "SELECT id, svg IS NOT NULL AS curated FROM tags ORDER BY (svg IS NULL), id",
+        )
+        .load(conn)
+        .await?;
+        let mut groups: Vec<(String, Vec<&Tag>)> = Vec::new();
+        for tag in &tags {
+            let key = normalize_tag(&tag.id).to_lowercase();
+            if key.is_empty() {
+                continue;
+            }
+            match groups.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, members)) => members.push(tag),
+                None => groups.push((key, vec![tag])),
+            }
+        }
+        for (_, members) in &groups {
+            let winner = members[0];
+            for loser in &members[1..] {
+                diesel::sql_query(
+                    "INSERT INTO recipe_tags (recipe_id, tag_id, position) \
+                     SELECT recipe_id, $2, position FROM recipe_tags WHERE tag_id = $1 \
+                     ON CONFLICT (recipe_id, tag_id) DO NOTHING",
+                )
+                .bind::<Text, _>(&loser.id)
+                .bind::<Text, _>(&winner.id)
+                .execute(conn)
+                .await?;
+                // Cascades to the loser's recipe_tags rows.
+                diesel::sql_query("DELETE FROM tags WHERE id = $1")
+                    .bind::<Text, _>(&loser.id)
+                    .execute(conn)
+                    .await?;
+            }
+            let canonical = canonical_tag_name(&winner.id);
+            if !winner.curated && canonical != winner.id {
+                diesel::sql_query("UPDATE tags SET id = $2 WHERE id = $1")
+                    .bind::<Text, _>(&winner.id)
+                    .bind::<Text, _>(&canonical)
+                    .execute(conn)
+                    .await?;
+            }
+        }
+        Ok(())
+    })
+    .await?;
     Ok(())
 }

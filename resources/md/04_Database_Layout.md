@@ -85,8 +85,16 @@ CREATE TABLE tags (
 );
 ```
 
-> Tags are free and global: curated ones (with an icon) plus every tag a recipe save created. `id = name` is a deliberate
-> simplification — see Open Questions in 03_Data_Models.md for the renaming caveat.
+> Tags are free and global: curated ones (with an icon) plus every tag a recipe save created, in the canonical spelling
+> (#714, see `02_API_Design.md`). `id = name` is a deliberate simplification — see Open Questions in 03_Data_Models.md
+> for the renaming caveat.
+>
+> **028 (canonical spellings):** the SQL file only makes the `recipe_tags` foreign key `ON UPDATE CASCADE`. The renaming
+> is a one-off in Rust right after the migrations (`canonicalize_tags` in `src/db/mod.rs`, claim `028_canonical_tags`),
+> so it uses the same `canonical_tag_name` as recipe saves rather than SQL `lower()`/`upper()`, which follow the
+> database's locale. Every tag without an icon gets its canonical spelling; tags that become the same tag (equal after
+> normalizing, case ignored, e.g. `low  Carb` and `LOW CARB`) are merged as in 018: the curated one, else the smallest
+> id wins, the losers' recipes move over with their position.
 
 ---
 
@@ -271,12 +279,15 @@ Junction table for the many-to-many relationship between recipes and tags. Prese
 ```sql
 CREATE TABLE recipe_tags (
     recipe_id  BIGINT NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
-    tag_id     TEXT   NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    tag_id     TEXT   NOT NULL REFERENCES tags(id) ON DELETE CASCADE ON UPDATE CASCADE,  -- 028
     position   INT    NOT NULL DEFAULT 0,
 
     PRIMARY KEY (recipe_id, tag_id)
 );
 ```
+
+> Renaming a tag (028) carries its rows along; that is an UPDATE of `recipe_tags`, so the recipes' `sync_version`
+> moves (025) and clients pick up the new name with the delta sync. `updated_at` stays.
 
 ---
 
@@ -894,7 +905,8 @@ src/db/migrations/
 ├── 025_recipe_sync_version.sql   -- recipes.sync_version + bump triggers on recipes, its child tables, ingredients.name, images.name
 ├── 026_recipe_size_decimal.sql    -- recipes.size_number INT → NUMERIC(6,2) + check > 0 (once), recipes.size_note
 ├── 027_meal_plan.sql             -- meal_plan_entries (personal and group plans) + checks and indexes
-└── 028_shopping_lists.sql        -- shopping_lists, items, sources + version triggers
+├── 028_shopping_lists.sql        -- shopping_lists, items, sources + version triggers
+└── 028_canonical_tags.sql        -- recipe_tags FK ON UPDATE CASCADE; tag renaming as a one-off in Rust (#714)
 ```
 
 CHECK constraints that may change later (e.g. the ingredient category list in 014) are dropped and re-added on every

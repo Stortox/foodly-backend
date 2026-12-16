@@ -62,6 +62,56 @@ pub fn normalize_tag(raw: &str) -> String {
         .join(" ")
 }
 
+/// The spelling a new tag gets (Foodly-FE #714, „Satzanfang groß, Rest klein“), in three steps:
+///
+/// 1. [`normalize_tag`].
+/// 2. Every word lowercase, except a word of 2 to 4 letters written all in capitals (`BBQ`, `XXL`).
+///    Words are separated by spaces (`LOW-CARB` is one word); a word with anything but letters is
+///    never kept (`5MIN` → `5min`). Not when every word with letters of a longer name is in
+///    capitals: that is shouting (`LOW CARB` → `Low carb`, while `SÜSS` and `BBQ sauce` stay).
+/// 3. The first letter that starts a word part (not right after a letter or digit) uppercase:
+///    `5 minuten` → `5 Minuten`, `(vegan)` → `(Vegan)`, `5min` stays.
+///
+/// Curated tags (with an icon) keep the admin's name and never pass through here.
+#[must_use]
+pub fn canonical_tag_name(raw: &str) -> String {
+    let normalized = normalize_tag(raw);
+    let words: Vec<&str> = normalized.split(' ').collect();
+    let all_caps = |word: &str| word.chars().all(|c| c.is_alphabetic() && c.is_uppercase());
+    let lettered: Vec<&&str> = words
+        .iter()
+        .filter(|w| w.chars().any(char::is_alphabetic))
+        .collect();
+    let shouted = lettered.len() > 1 && lettered.iter().all(|w| !w.chars().any(char::is_lowercase));
+    let lowered = words
+        .iter()
+        .map(|&word| {
+            let acronym = !shouted && (2..=4).contains(&word.chars().count()) && all_caps(word);
+            if acronym {
+                word.to_owned()
+            } else {
+                word.to_lowercase()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    // The first letter that starts a word part: not right after a letter or digit (`5min` stays,
+    // `5 minuten` → `5 Minuten`, `(vegan)` → `(Vegan)`).
+    let mut previous = None::<char>;
+    let first = lowered.char_indices().find(|&(_, c)| {
+        let starts = c.is_alphabetic() && !previous.is_some_and(char::is_alphanumeric);
+        previous = Some(c);
+        starts
+    });
+    match first {
+        Some((i, c)) => {
+            let rest = &lowered[i + c.len_utf8()..];
+            format!("{}{}{rest}", &lowered[..i], c.to_uppercase())
+        }
+        None => lowered,
+    }
+}
+
 /// Minimum length of a password in bytes (register and password change).
 pub const MIN_PASSWORD_LEN: usize = 8;
 
@@ -133,6 +183,45 @@ mod tests {
         assert_eq!(normalize_tag("C#"), "C#");
         assert_eq!(normalize_tag("   "), "");
         assert_eq!(normalize_tag("#"), "");
+    }
+
+    #[test]
+    fn canonical_tag_names() {
+        for (raw, canonical) in [
+            ("vegan", "Vegan"),
+            ("VEGAN", "Vegan"),
+            (" Vegan ", "Vegan"),
+            ("low carb", "Low carb"),
+            ("Low Carb", "Low carb"),
+            ("LOW CARB", "Low carb"),
+            ("bbq", "Bbq"),
+            ("BBQ sauce", "BBQ sauce"),
+            ("grill XXL", "Grill XXL"),
+            ("schnell & einfach", "Schnell & einfach"),
+            ("ÄPFEL", "Äpfel"),
+            ("äpfel", "Äpfel"),
+            ("SÜSS", "SÜSS"),
+            ("süß", "Süß"),
+            ("LOW-CARB", "Low-carb"),
+            ("5MIN", "5min"),
+            ("XXL BBQ", "Xxl bbq"),
+            ("LOW & CARB", "Low & carb"),
+            ("BBQ & Grill", "BBQ & grill"),
+            ("5 minuten", "5 Minuten"),
+            ("(vegan)", "(Vegan)"),
+            ("#meal  PREP", "Meal PREP"),
+            ("A", "A"),
+            ("Ab", "Ab"),
+        ] {
+            assert_eq!(canonical_tag_name(raw), canonical, "{raw:?}");
+            assert_eq!(
+                canonical_tag_name(canonical),
+                canonical,
+                "idempotent for {canonical:?}"
+            );
+        }
+        assert_eq!(canonical_tag_name("   "), "");
+        assert_eq!(canonical_tag_name("#"), "");
     }
 
     #[test]
