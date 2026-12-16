@@ -63,6 +63,7 @@ diesel::table! {
         name -> Nullable<Text>,
         owner_id -> Nullable<BigInt>,
         size_bytes -> BigInt,
+        uploaded_at -> Timestamptz,
     }
 }
 

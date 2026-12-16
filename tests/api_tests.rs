@@ -5486,3 +5486,220 @@ fn test_ingredient_starter_list_migration_is_generated_from_json() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+// ─── Orphaned image cleanup (Foodly-FE #554) ───────────────────────────
+
+mod image_cleanup {
+    use super::*;
+    use foodly_backend::services::image_cleanup::{CleanupReport, cleanup_orphan_images};
+    use foodly_backend::services::storage;
+
+    /// State with its own storage directory, so file assertions cannot race
+    /// other tests writing to `/tmp`.
+    async fn cleanup_state(test: &str) -> AppState {
+        let dir = std::env::temp_dir().join(format!(
+            "foodly-cleanup-{}-{test}-{}",
+            std::process::id(),
+            DB_COUNTER.load(Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        AppState {
+            image_storage_path: dir,
+            ..test_state().await
+        }
+    }
+
+    async fn backdate(state: &AppState, image_id: i64, hours: i32) {
+        let mut conn = state.pool.get().await.unwrap();
+        conn.batch_execute(&format!(
+            "UPDATE images SET uploaded_at = now() - interval '{hours} hours' WHERE id = {image_id}"
+        ))
+        .await
+        .unwrap();
+    }
+
+    async fn hash_of(state: &AppState, image_id: i64) -> String {
+        use diesel::prelude::*;
+        use diesel_async::RunQueryDsl;
+        use foodly_backend::schema::images;
+        let mut conn = state.pool.get().await.unwrap();
+        images::table
+            .find(image_id)
+            .select(images::hash)
+            .first(&mut conn)
+            .await
+            .unwrap()
+    }
+
+    async fn row_exists(state: &AppState, image_id: i64) -> bool {
+        use diesel::prelude::*;
+        use diesel_async::RunQueryDsl;
+        use foodly_backend::schema::images;
+        let mut conn = state.pool.get().await.unwrap();
+        diesel::select(diesel::dsl::exists(images::table.find(image_id)))
+            .get_result(&mut conn)
+            .await
+            .unwrap()
+    }
+
+    fn file_exists(state: &AppState, hash: &str) -> bool {
+        storage::get_image_path(&state.image_storage_path, hash)
+            .unwrap()
+            .exists()
+    }
+
+    async fn run(state: &AppState) -> CleanupReport {
+        cleanup_orphan_images(&state.pool, &state.image_storage_path, 24)
+            .await
+            .unwrap()
+    }
+
+    async fn user(app: &axum::Router, name: &str) -> String {
+        register_test_user(app, name, &format!("{name}@cleanup.test"), "password123")
+            .await
+            .0
+    }
+
+    #[tokio::test]
+    async fn old_orphan_is_deleted_with_its_file_and_young_one_stays() {
+        let state = cleanup_state("orphan").await;
+        let app = app(state.clone());
+        let token = user(&app, "orphan").await;
+        let bytes = test_png(b"old orphan");
+        let old = upload_image_id(&app, &token, &bytes).await;
+        let young = upload_image_id(&app, &token, &test_png(b"young orphan")).await;
+        let old_hash = hash_of(&state, old).await;
+        let young_hash = hash_of(&state, young).await;
+        backdate(&state, old, 25).await;
+        backdate(&state, young, 23).await;
+
+        let report = run(&state).await;
+
+        assert_eq!(report.images, 1);
+        assert_eq!(report.files, 1);
+        assert_eq!(report.bytes, bytes.len() as u64);
+        assert_eq!(report.failed, 0);
+        assert!(!row_exists(&state, old).await);
+        assert!(!file_exists(&state, &old_hash));
+        assert!(row_exists(&state, young).await);
+        assert!(file_exists(&state, &young_hash));
+    }
+
+    #[tokio::test]
+    async fn recipe_images_and_profile_picture_stay() {
+        let state = cleanup_state("referenced").await;
+        let app = app(state.clone());
+        let token = user(&app, "referenced").await;
+        let main = upload_image_id(&app, &token, &test_png(b"main")).await;
+        let gallery = upload_image_id(&app, &token, &test_png(b"gallery")).await;
+        let (status, _) = send_recipe_with_images(&app, &token, None, Some(main), &[gallery]).await;
+        assert!(status.is_success());
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/users/me/profile-picture")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "image/png")
+                    .body(Body::from(test_png(b"avatar")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let avatar_hash = storage::hash_bytes(&test_png(b"avatar"));
+        let avatar = {
+            use diesel::prelude::*;
+            use diesel_async::RunQueryDsl;
+            use foodly_backend::schema::images;
+            let mut conn = state.pool.get().await.unwrap();
+            images::table
+                .filter(images::hash.eq(&avatar_hash))
+                .select(images::id)
+                .first::<i64>(&mut conn)
+                .await
+                .unwrap()
+        };
+        for id in [main, gallery, avatar] {
+            backdate(&state, id, 100).await;
+        }
+
+        assert_eq!(run(&state).await, CleanupReport::default());
+        for id in [main, gallery, avatar] {
+            assert!(row_exists(&state, id).await);
+            assert!(file_exists(&state, &hash_of(&state, id).await));
+        }
+    }
+
+    #[tokio::test]
+    async fn image_of_deleted_recipe_is_collected() {
+        let state = cleanup_state("deleted-recipe").await;
+        let app = app(state.clone());
+        let token = user(&app, "deletedrecipe").await;
+        let image = upload_image_id(&app, &token, &test_png(b"recipe gone")).await;
+        let (status, recipe) = send_recipe_with_images(&app, &token, None, Some(image), &[]).await;
+        assert!(status.is_success());
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!(
+                        "/api/v1/recipes/{}",
+                        recipe["id"].as_i64().unwrap()
+                    ))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        backdate(&state, image, 25).await;
+
+        assert_eq!(run(&state).await.images, 1);
+        assert!(!row_exists(&state, image).await);
+    }
+
+    #[tokio::test]
+    async fn reupload_restarts_the_grace_period() {
+        let state = cleanup_state("reupload").await;
+        let app = app(state.clone());
+        let token = user(&app, "reupload").await;
+        let bytes = test_png(b"picked again");
+        let image = upload_image_id(&app, &token, &bytes).await;
+        backdate(&state, image, 48).await;
+
+        assert_eq!(upload_image_id(&app, &token, &bytes).await, image);
+
+        assert_eq!(run(&state).await.images, 0);
+        assert!(row_exists(&state, image).await);
+    }
+
+    #[tokio::test]
+    async fn shared_file_stays_while_a_tag_icon_uses_the_hash() {
+        let state = cleanup_state("shared").await;
+        let app = app(state.clone());
+        let token = user(&app, "shared").await;
+        let image = upload_image_id(&app, &token, &test_png(b"shared bytes")).await;
+        let hash = hash_of(&state, image).await;
+        {
+            let mut conn = state.pool.get().await.unwrap();
+            conn.batch_execute(&format!(
+                "INSERT INTO tags (id, svg) VALUES ('CleanupShared', '{hash}')"
+            ))
+            .await
+            .unwrap();
+        }
+        backdate(&state, image, 25).await;
+
+        let report = run(&state).await;
+
+        assert_eq!(report.images, 1);
+        assert_eq!(report.files, 0);
+        assert!(!row_exists(&state, image).await);
+        assert!(file_exists(&state, &hash));
+    }
+}

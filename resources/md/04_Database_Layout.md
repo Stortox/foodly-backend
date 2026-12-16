@@ -158,7 +158,8 @@ CREATE TABLE images (
     hash     TEXT NOT NULL UNIQUE,   -- content hash = filename on disk
     name     TEXT,                   -- optional display name
     owner_id BIGINT REFERENCES users(id),  -- uploader; NULL for legacy/system images
-    size_bytes BIGINT NOT NULL DEFAULT 0   -- for the per-user quota; 0 for images before 012
+    size_bytes BIGINT NOT NULL DEFAULT 0,  -- for the per-user quota; 0 for images before 012
+    uploaded_at TIMESTAMPTZ NOT NULL DEFAULT now()  -- last upload of these bytes (017)
 );
 
 CREATE INDEX idx_images_owner_id ON images(owner_id);
@@ -166,6 +167,18 @@ CREATE INDEX idx_images_owner_id ON images(owner_id);
 
 > The actual image binary lives on disk at `<storage_root>/<hash[0:2]>/<hash[2:4]>/<hash>`. `owner_id`
 > records who uploaded the image so that only the owner may delete it.
+
+**Orphan cleanup (Foodly-FE #554).** An image lives only while something references it: a recipe
+(`recipes.main_image_id` or `recipe_images`) or a user's profile picture (`users.profile_picture`, a hash).
+The server deletes every other image whose `uploaded_at` is older than the grace period
+(`IMAGE_ORPHAN_GRACE_HOURS`, default 24) — once at start, then hourly (`src/services/image_cleanup.rs`).
+That covers editor uploads that were never saved (discarded edits, discarded copies, dropped offline
+conflicts), images removed from a recipe and images of deleted recipes. Each image goes in its own
+transaction (row, and with it `image_uploaders` by cascade); the file is removed after the commit, under
+the hash lock and only if no `images` row, profile picture or tag icon (`tags.svg`) uses the hash.
+Re-uploading known bytes refreshes `uploaded_at`, so a picture being attached again is never collected
+in between. Rows from before migration 017 got the migration time as `uploaded_at`. Each run logs the
+number of images and files and the bytes freed. `IMAGE_CLEANUP=off` disables the job.
 
 ### `image_uploaders`
 
@@ -535,6 +548,8 @@ erDiagram
         text hash UK
         text name
         bigint owner_id FK
+        bigint size_bytes
+        timestamptz uploaded_at
     }
 
     recipe_editors {

@@ -1345,6 +1345,8 @@ server → client (event):    { type: string, payload?: unknown }   // no id
 | `CORS_ALLOWED_ORIGINS`  | `http://localhost:5173`     | Comma-separated allowed browser origins.                                    |
 | `IMAGE_STORAGE_PATH`    | *(app default)*             | Root directory for content-addressed image files.                           |
 | `UPLOAD_QUOTA_MB`       | `200`                       | Storage per user for owned images (MiB, > 0); above it uploads get `413`.    |
+| `IMAGE_ORPHAN_GRACE_HOURS` | `24`                     | Unreferenced images younger than this (hours, > 0) are kept by the cleanup. |
+| `IMAGE_CLEANUP`         | *(on)*                      | `off` disables the hourly orphaned-image cleanup (see 04, `images`).        |
 | `DATABASE_URL`          | *(required)*                | PostgreSQL connection string.                                               |
 | `IMPORT_ALLOW_PRIVATE_IPS` | *(empty)*                | Comma-separated IPs the URL import may fetch although non-public (tests only). |
 
