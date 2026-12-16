@@ -18,7 +18,7 @@ use axum::{
     http::StatusCode,
     routing::{patch, post},
 };
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use diesel::prelude::*;
 use diesel::result::OptionalExtension;
 use diesel::sql_types::{Array, BigInt, Bool, Date, Double, Integer, Nullable, Text};
@@ -87,8 +87,22 @@ async fn plan_for(
     }
 }
 
+/// 422 for dates outside the years 1–9999: chrono parses far more than Postgres'
+/// `date` holds, which would otherwise fail in the database as a 500.
+fn check_date(field: &str, date: NaiveDate) -> Result<(), AppError> {
+    if (1..=9999).contains(&date.year()) {
+        Ok(())
+    } else {
+        Err(AppError::Unprocessable(format!(
+            "{field} must be a date in the years 1 to 9999"
+        )))
+    }
+}
+
 /// 422 unless `from..=to` is a forward range of at most `max_days` days.
 fn check_range(from: NaiveDate, to: NaiveDate, max_days: i64) -> Result<(), AppError> {
+    check_date("from", from)?;
+    check_date("to", to)?;
     if to < from {
         return Err(AppError::Unprocessable("to must not be before from".into()));
     }
@@ -370,6 +384,7 @@ async fn create_entry(
     Extension(u_id): Extension<i64>,
     Json(payload): Json<CreateMealPlanEntry>,
 ) -> Result<(StatusCode, Json<MealPlanEntry>), AppError> {
+    check_date("date", payload.date)?;
     let text = match (&payload.recipe_id, &payload.text) {
         (Some(_), None) => None,
         (None, Some(text)) => Some(normalize_text(text)?),
@@ -488,6 +503,9 @@ async fn update_entry(
                 .into(),
         ));
     }
+    if let Some(date) = payload.date {
+        check_date("date", date)?;
+    }
     let text = payload.text.as_deref().map(normalize_text).transpose()?;
     if let Some(Some(servings)) = payload.servings {
         check_two_decimals("servings", servings)?;
@@ -572,6 +590,11 @@ async fn copy_entries(
     Json(payload): Json<CopyMealPlan>,
 ) -> Result<Json<MealPlanCopyResult>, AppError> {
     check_range(payload.from, payload.to, MAX_COPY_DAYS)?;
+    check_date("targetFrom", payload.target_from)?;
+    check_date(
+        "targetFrom",
+        payload.target_from + (payload.to - payload.from),
+    )?;
     let offset = i32::try_from((payload.target_from - payload.from).num_days())
         .map_err(|_| AppError::Unprocessable("targetFrom is out of range".into()))?;
 

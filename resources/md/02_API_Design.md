@@ -1425,7 +1425,8 @@ A member leaves the group (they were not asked when added). Afterwards the group
 
 ## Meal Plan
 
-The planner (Foodly-FE #658): entries per **local calendar day** (`date` as `YYYY-MM-DD`, no time zone) and meal
+The planner (Foodly-FE #658): entries per **local calendar day** (`date` as `YYYY-MM-DD`, no time zone, years 1–9999,
+otherwise `422`) and meal
 (`breakfast`, `lunch`, `dinner`). Each entry is a recipe or a free text. Every user has a personal plan, every group
 has one plan.
 

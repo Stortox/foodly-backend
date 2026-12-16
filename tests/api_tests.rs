@@ -11014,6 +11014,13 @@ mod meal_plan {
             json!({ "date": "2026-12-21", "meal": "breakfast", "text": "Müsli" }),
         )
         .await;
+        // Added after dinner, listed before it: lunch comes first in the day, not by name.
+        let (_, lunch) = add(
+            &app,
+            &anna,
+            json!({ "date": "2026-12-21", "meal": "lunch", "text": "Brot" }),
+        )
+        .await;
         let (status, group_entry) = add(
             &app,
             &ben,
@@ -11035,6 +11042,7 @@ mod meal_plan {
         let expected = vec![
             group_entry["id"].as_i64().unwrap(),
             breakfast["id"].as_i64().unwrap(),
+            lunch["id"].as_i64().unwrap(),
             dinner["id"].as_i64().unwrap(),
             second["id"].as_i64().unwrap(),
         ];
@@ -11110,13 +11118,15 @@ mod meal_plan {
             let (status, body) = add(&app, &anna, day(bad.clone())).await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {body}");
         }
-        let (status, _) = add(
-            &app,
-            &anna,
-            json!({ "date": "2026-12-21", "meal": "brunch", "text": "X" }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        for (date, meal) in [("2026-12-21", "brunch"), ("-5000-01-01", "lunch")] {
+            let (status, _) = add(
+                &app,
+                &anna,
+                json!({ "date": date, "meal": meal, "text": "X" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{date} {meal}");
+        }
         let (status, body) = add(&app, &anna, day(json!({ "text": "x".repeat(120) }))).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         let (status, body) = add(
@@ -11438,7 +11448,25 @@ mod meal_plan {
         let (_, after) = list(&app, &anna, "from=2026-12-21&to=2026-12-27").await;
         assert_eq!(before, after);
 
-        // More than 31 days, a stranger's group and a backwards range are refused.
+        // Exactly 31 days are fine; more, dates Postgres cannot hold and a stranger's group are not.
+        let (status, body) = call(
+            &app,
+            &anna,
+            "POST",
+            "/meal-plan/copy",
+            Some(json!({ "from": "2026-12-01", "to": "2026-12-31", "targetFrom": "2027-03-01" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, _) = call(
+            &app,
+            &anna,
+            "POST",
+            "/meal-plan/copy",
+            Some(json!({ "from": "2026-12-01", "to": "2026-12-07", "targetFrom": "9999-12-30" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         let (status, _) = call(
             &app,
             &anna,
