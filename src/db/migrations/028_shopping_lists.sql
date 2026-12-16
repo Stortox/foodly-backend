@@ -51,13 +51,14 @@ ALTER TABLE shopping_list_items ADD CONSTRAINT shopping_list_items_category_chec
 ));
 
 -- Which recipes (and plan entries) an item was added for: "für A, B". A deleted recipe takes its
--- source rows with it, the item stays; a deleted plan entry only clears the reference.
+-- source rows with it, the item stays; a deleted plan entry only clears the reference. NULLs stay
+-- distinct in the unique key on purpose: clearing the entry may leave two equal rows (item, recipe,
+-- NULL), which must not make deleting a plan entry fail; reads collapse them, inserts check first.
 CREATE TABLE IF NOT EXISTS shopping_list_item_sources (
     item_id             BIGINT NOT NULL REFERENCES shopping_list_items(id) ON DELETE CASCADE,
     recipe_id           BIGINT NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
     meal_plan_entry_id  BIGINT REFERENCES meal_plan_entries(id) ON DELETE SET NULL,
-    CONSTRAINT shopping_list_item_sources_unique
-        UNIQUE NULLS NOT DISTINCT (item_id, recipe_id, meal_plan_entry_id)
+    CONSTRAINT shopping_list_item_sources_unique UNIQUE (item_id, recipe_id, meal_plan_entry_id)
 );
 CREATE INDEX IF NOT EXISTS idx_shopping_list_item_sources_recipe
     ON shopping_list_item_sources (recipe_id);
