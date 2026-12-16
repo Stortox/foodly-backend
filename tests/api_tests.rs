@@ -5740,6 +5740,67 @@ mod image_cleanup {
     }
 
     #[tokio::test]
+    async fn main_image_swap_releases_only_the_old_one() {
+        let state = cleanup_state("main-swap").await;
+        let app = app(state.clone());
+        let token = user(&app, "mainswap").await;
+        let old = upload_image_id(&app, &token, &test_png(b"old main")).await;
+        let new = upload_image_id(&app, &token, &test_png(b"new main")).await;
+        let (status, recipe) = send_recipe_with_images(&app, &token, None, Some(old), &[]).await;
+        assert!(status.is_success());
+        backdate(&state, old, 48).await;
+        backdate(&state, new, 48).await;
+
+        let recipe_id = recipe["id"].as_i64().unwrap();
+        let (status, _) =
+            send_recipe_with_images(&app, &token, Some(recipe_id), Some(new), &[]).await;
+        assert!(status.is_success());
+
+        assert_eq!(run(&state).await.images, 0, "old main just released");
+        backdate(&state, old, 25).await;
+        assert_eq!(run(&state).await.images, 1);
+        assert!(!row_exists(&state, old).await);
+        assert!(row_exists(&state, new).await);
+    }
+
+    async fn put_profile_picture(app: &axum::Router, token: &str, bytes: Vec<u8>) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/users/me/profile-picture")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "image/png")
+                    .body(Body::from(bytes))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn replaced_profile_picture_kept_for_another_uploader_gets_grace() {
+        let state = cleanup_state("avatar-swap").await;
+        let app = app(state.clone());
+        let alice = user(&app, "aliceavatar").await;
+        let bob = user(&app, "bobavatar").await;
+        let shared = test_png(b"shared avatar");
+        put_profile_picture(&app, &alice, shared.clone()).await;
+        // Bob uploaded the same bytes, so Alice's swap keeps the row.
+        let image = upload_image_id(&app, &bob, &shared).await;
+        backdate(&state, image, 48).await;
+
+        put_profile_picture(&app, &alice, test_png(b"new avatar")).await;
+
+        assert!(row_exists(&state, image).await);
+        assert_eq!(run(&state).await.images, 0, "picture just released");
+        backdate(&state, image, 25).await;
+        assert_eq!(run(&state).await.images, 1);
+    }
+
+    #[tokio::test]
     async fn reupload_restarts_the_grace_period() {
         let state = cleanup_state("reupload").await;
         let app = app(state.clone());

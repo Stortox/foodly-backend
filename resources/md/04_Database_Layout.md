@@ -41,6 +41,7 @@ CREATE TABLE users (
 );
 
 CREATE INDEX idx_users_name_trgm ON users USING gin (name gin_trgm_ops);
+CREATE INDEX idx_users_profile_picture ON users(profile_picture);  -- 017, orphan cleanup
 ```
 
 > The trigram index on `name` powers the `GET /api/v1/users/search?q=...` endpoint (substring/prefix matching). Requires `CREATE EXTENSION IF NOT EXISTS "pg_trgm";`.
@@ -177,8 +178,9 @@ conflicts), images removed from a recipe and images of deleted recipes. Each ima
 transaction (row, and with it `image_uploaders` by cascade); the file is removed after the commit, under
 the hash lock and only if no `images` row, profile picture or tag icon (`tags.svg`) uses the hash.
 `uploaded_at` is refreshed by every upload of the bytes (re-uploading known bytes included). Triggers append
-to `image_releases` whenever a recipe drops the image (gallery entry deleted, main image changed, recipe
-deleted) or a user's profile picture changes away from it, so the grace period also protects an edit
+to `image_releases` whenever a `recipe_images` row is deleted (every save replaces the gallery, so each save
+logs its gallery images; recipe deletes cascade), a recipe's main image changes or the recipe is deleted,
+or a user's profile picture changes away from it, so the grace period also protects an edit
 elsewhere (another device, the offline queue) that still holds an image just removed. Rows from before
 migration 017 got the migration time as `uploaded_at`. Rows a running transaction holds (e.g. a recipe
 save attaching them) are skipped until the next run. Each run logs the
@@ -235,6 +237,7 @@ CREATE TABLE recipes (
 );
 
 CREATE INDEX idx_recipes_owner ON recipes(owner_id);
+CREATE INDEX idx_recipes_main_image ON recipes(main_image_id);  -- 017, orphan cleanup
 ```
 
 > `updated_at` is bumped only on **content** changes (name, sections, ingredients, etc.) — not on permission/sharing changes.
@@ -269,6 +272,8 @@ CREATE TABLE recipe_images (
 
     PRIMARY KEY (recipe_id, image_id)
 );
+
+CREATE INDEX idx_recipe_images_image ON recipe_images(image_id);  -- 017, orphan cleanup
 ```
 
 ---
@@ -696,7 +701,8 @@ src/db/migrations/
 │   …
 ├── 014_ingredient_catalog.sql    -- ALTER ingredients (plural, category, …), ingredient_aliases, ingredient_unit_weights
 ├── 015_ingredient_starter_list.sql -- generated starter list of catalog ingredients
-└── 016_rating_quarters.sql       -- user_ratings.rating (1–5) → rating_quarters (4–20), values × 4, once
+├── 016_rating_quarters.sql       -- user_ratings.rating (1–5) → rating_quarters (4–20), values × 4, once
+└── 017_image_orphan_grace.sql    -- images.uploaded_at, image_releases + release triggers, indexes for the orphan cleanup
 ```
 
 CHECK constraints that may change later (e.g. the ingredient category list in 014) are dropped and re-added on every

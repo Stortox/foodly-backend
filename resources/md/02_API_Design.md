@@ -316,7 +316,8 @@ The upload is also registered in the `images` table (`owner_id` = the user), so 
 It counts against the storage quota (the bytes of a previous picture that will be deleted count as free, so a swap
 works at the quota) and is rate limited like `POST /images`. The previous picture (image row and file)
 is deleted unless it is still in use: another user's profile picture, a recipe image, or an image someone else owns or
-uploaded too.
+uploaded too. A previous picture kept only because someone else uploaded it too is then removed by the orphan
+cleanup once the grace period has passed (see `POST /api/v1/images`).
 
 **Response `200 OK`:**
 ```json
@@ -1129,6 +1130,12 @@ Images are stored on the server's disk, addressed by content hash. The database 
 
 Upload an image. **Requires authentication** (`Authorization: Bearer <token>`). The uploader is recorded as `owner_id`. Body is the raw image binary (`Content-Type: image/jpeg`, `image/png`, or `image/webp`) — not multipart. The format is detected from magic bytes, not the request header; SVG, HTML and anything else is `422`. Max body size: 8 MiB.
 
+Images live only while a recipe (main or gallery image) or a profile picture references them. An unreferenced
+image is deleted by the server's hourly cleanup once `IMAGE_ORPHAN_GRACE_HOURS` (default 24) have passed since
+its last upload and since a recipe or profile picture last dropped it. Re-uploading the bytes restarts the
+clock, so a client holding an image id longer than that (e.g. an old offline save) should re-upload before
+saving; a recipe save with a deleted image id gets `422`. Details: `04_Database_Layout.md`, `images`.
+
 **Response `201 Created`** for a new image, **`200 OK`** when re-uploading identical
 bytes (the content hash already exists, so the existing row is returned — the upload
 is idempotent; the owner stays, but the caller is recorded as an uploader and may use the image in recipes):
@@ -1178,7 +1185,7 @@ Delete an image by its content hash from both the database and the server's disk
 
 **Requires authentication** and the caller must be the uploader (owner). Non-owners receive `404` — the existence of someone else's image is never revealed (`404` rather than `403` is intentional).
 
-If the image is still referenced (a user's profile picture, a recipe main image, or a recipe gallery image), the image is kept: the row (including `owner_id`), the file, and the references stay untouched, so the owner can retry the delete once the last reference is gone.
+If the image is still referenced (a user's profile picture, a recipe main image, or a recipe gallery image), the image is kept: the row (including `owner_id`), the file, and the references stay untouched. Once the last reference is gone, the orphan cleanup deletes it after the grace period (see `POST /api/v1/images`); the owner may also retry the delete.
 
 **Response `204 No Content`**
 
