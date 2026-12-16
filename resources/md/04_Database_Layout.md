@@ -631,7 +631,7 @@ CREATE TABLE shopping_list_item_sources (
     item_id             BIGINT NOT NULL REFERENCES shopping_list_items(id) ON DELETE CASCADE,
     recipe_id           BIGINT NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
     meal_plan_entry_id  BIGINT REFERENCES meal_plan_entries(id) ON DELETE SET NULL,
-    UNIQUE NULLS NOT DISTINCT (item_id, recipe_id, meal_plan_entry_id)
+    UNIQUE (item_id, recipe_id, meal_plan_entry_id)   -- NULLs distinct: deleting a plan entry never fails
 );
 ```
 

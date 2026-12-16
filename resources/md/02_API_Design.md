@@ -1605,6 +1605,7 @@ decimals); `unit` (≤ 40) and `note` (≤ 500) trimmed, blank = `null`. `recipe
   (`200 g` + `0.3 kg` = `500 g`, `0.5 l` + `250 ml` = `750 ml`).
 - Everything else becomes its own line: other units, pieces against grams, free text (no `ingredientId`), an amount
   against none, or a checked existing item.
+- A sum that would exceed the amount limit stays a separate line.
 - Items of the same batch merge with each other too. Each write locks the list, so two people adding the same
   ingredient at once still get one line.
 
