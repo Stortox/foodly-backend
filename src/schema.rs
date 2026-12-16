@@ -78,13 +78,14 @@ diesel::table! {
         time_display -> Nullable<Text>,
         work_minutes -> Nullable<Integer>,
         overall_minutes -> Nullable<Integer>,
-        size_number -> Nullable<Integer>,
+        size_number -> Nullable<Numeric>,
         size_text -> Nullable<Text>,
         notes -> Array<Nullable<Text>>,
         main_image_id -> Nullable<BigInt>,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
         nutrition -> Nullable<Jsonb>,
+        size_note -> Nullable<Text>,
     }
 }
 
