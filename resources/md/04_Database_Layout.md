@@ -159,7 +159,7 @@ CREATE TABLE images (
     name     TEXT,                   -- optional display name
     owner_id BIGINT REFERENCES users(id),  -- uploader; NULL for legacy/system images
     size_bytes BIGINT NOT NULL DEFAULT 0,  -- for the per-user quota; 0 for images before 012
-    last_used_at TIMESTAMPTZ NOT NULL DEFAULT now()  -- last upload, or last time a recipe dropped it (017)
+    uploaded_at TIMESTAMPTZ NOT NULL DEFAULT now()  -- last upload of these bytes (017)
 );
 
 CREATE INDEX idx_images_owner_id ON images(owner_id);
@@ -170,18 +170,34 @@ CREATE INDEX idx_images_owner_id ON images(owner_id);
 
 **Orphan cleanup (Foodly-FE #554).** An image lives only while something references it: a recipe
 (`recipes.main_image_id` or `recipe_images`) or a user's profile picture (`users.profile_picture`, a hash).
-The server deletes every other image whose `last_used_at` is older than the grace period
+The server deletes every other image that was neither uploaded nor released within the grace period
 (`IMAGE_ORPHAN_GRACE_HOURS`, default 24) — once at start, then hourly (`src/services/image_cleanup.rs`).
 That covers editor uploads that were never saved (discarded edits, discarded copies, dropped offline
 conflicts), images removed from a recipe and images of deleted recipes. Each image goes in its own
 transaction (row, and with it `image_uploaders` by cascade); the file is removed after the commit, under
 the hash lock and only if no `images` row, profile picture or tag icon (`tags.svg`) uses the hash.
-`last_used_at` is refreshed by every upload of the bytes (re-uploading known bytes included) and, by
-triggers, whenever a recipe drops the image (gallery entry deleted, main image changed, recipe deleted), so
-the grace period also protects an edit elsewhere (another device, the offline queue) that still holds an
-image just removed. Rows from before migration 017 got the migration time. Rows a running transaction
-holds (e.g. a recipe save attaching them) are skipped until the next run. Each run logs the
+`uploaded_at` is refreshed by every upload of the bytes (re-uploading known bytes included). Triggers append
+to `image_releases` whenever a recipe drops the image (gallery entry deleted, main image changed, recipe
+deleted) or a user's profile picture changes away from it, so the grace period also protects an edit
+elsewhere (another device, the offline queue) that still holds an image just removed. Rows from before
+migration 017 got the migration time as `uploaded_at`. Rows a running transaction holds (e.g. a recipe
+save attaching them) are skipped until the next run. Each run logs the
 number of images and files and the bytes freed. `IMAGE_CLEANUP=off` disables the job.
+
+### `image_releases`
+
+When a recipe or profile picture last dropped an image (017), written by triggers on `recipe_images`,
+`recipes` and `users`. Append-only and without a foreign key on purpose, so recording a release never locks
+`images` rows; the cleanup ignores and prunes entries older than the grace period.
+
+```sql
+CREATE TABLE image_releases (
+    image_id    BIGINT      NOT NULL,
+    released_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX idx_image_releases_image ON image_releases(image_id, released_at);
+```
 
 ### `image_uploaders`
 
@@ -552,7 +568,7 @@ erDiagram
         text name
         bigint owner_id FK
         bigint size_bytes
-        timestamptz last_used_at
+        timestamptz uploaded_at
     }
 
     recipe_editors {

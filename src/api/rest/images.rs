@@ -174,7 +174,7 @@ pub async fn put_image(
         // Restarts the orphan cleanup's grace period: the caller is about to
         // reference these bytes again (see `services::image_cleanup`).
         diesel::update(images::table.find(image.0))
-            .set(images::last_used_at.eq(diesel::dsl::now))
+            .set(images::uploaded_at.eq(diesel::dsl::now))
             .execute(conn)
             .await?;
         (image, false)

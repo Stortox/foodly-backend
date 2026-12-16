@@ -5509,10 +5509,13 @@ mod image_cleanup {
         }
     }
 
+    /// Moves the image's upload and releases `hours` into the past.
     async fn backdate(state: &AppState, image_id: i64, hours: i32) {
         let mut conn = state.pool.get().await.unwrap();
         conn.batch_execute(&format!(
-            "UPDATE images SET last_used_at = now() - interval '{hours} hours' WHERE id = {image_id}"
+            "UPDATE images SET uploaded_at = now() - interval '{hours} hours' WHERE id = {image_id};
+             UPDATE image_releases SET released_at = now() - interval '{hours} hours'
+             WHERE image_id = {image_id}"
         ))
         .await
         .unwrap();
@@ -5634,13 +5637,17 @@ mod image_cleanup {
     }
 
     #[tokio::test]
-    async fn image_of_deleted_recipe_is_collected() {
+    async fn deleted_recipe_releases_its_images_with_grace() {
         let state = cleanup_state("deleted-recipe").await;
         let app = app(state.clone());
         let token = user(&app, "deletedrecipe").await;
-        let image = upload_image_id(&app, &token, &test_png(b"recipe gone")).await;
-        let (status, recipe) = send_recipe_with_images(&app, &token, None, Some(image), &[]).await;
+        let main = upload_image_id(&app, &token, &test_png(b"recipe gone main")).await;
+        let gallery = upload_image_id(&app, &token, &test_png(b"recipe gone gallery")).await;
+        let (status, recipe) =
+            send_recipe_with_images(&app, &token, None, Some(main), &[gallery]).await;
         assert!(status.is_success());
+        backdate(&state, main, 48).await;
+        backdate(&state, gallery, 48).await;
         let response = app
             .clone()
             .oneshot(
@@ -5657,10 +5664,13 @@ mod image_cleanup {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        backdate(&state, image, 25).await;
 
-        assert_eq!(run(&state).await.images, 1);
-        assert!(!row_exists(&state, image).await);
+        assert_eq!(run(&state).await.images, 0, "just released");
+        backdate(&state, main, 25).await;
+        backdate(&state, gallery, 25).await;
+        assert_eq!(run(&state).await.images, 2);
+        assert!(!row_exists(&state, main).await);
+        assert!(!row_exists(&state, gallery).await);
     }
 
     #[tokio::test]

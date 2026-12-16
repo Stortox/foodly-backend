@@ -11,11 +11,11 @@ use std::time::Duration;
 
 use diesel::dsl::{exists, not, sql};
 use diesel::prelude::*;
-use diesel::sql_types::{Integer, Timestamptz};
+use diesel::sql_types::Timestamptz;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 
 use crate::db::{DbPool, lock_image_hash};
-use crate::schema::{images, recipe_images, recipes, tags, users};
+use crate::schema::{image_releases, images, recipe_images, recipes, tags, users};
 use crate::services::storage;
 
 /// Grace period when `IMAGE_ORPHAN_GRACE_HOURS` is unset or invalid.
@@ -29,7 +29,7 @@ pub const CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 pub struct CleanupConfig {
     /// `false` with `IMAGE_CLEANUP=off`.
     pub enabled: bool,
-    /// Unreferenced images younger than this (by `images.last_used_at`) are kept,
+    /// Unreferenced images younger than this (by `images.uploaded_at` and `image_releases`) are kept,
     /// for edits in progress and the offline queue.
     pub grace_hours: i32,
 }
@@ -99,8 +99,8 @@ pub fn spawn(
     }))
 }
 
-/// Deletes every image that nothing references and that was last used (uploaded
-/// or dropped by a recipe) more than `grace_hours` ago: its row in one transaction per image, then its file
+/// Deletes every image that nothing references and that was neither uploaded
+/// nor dropped by a recipe or profile picture in the last `grace_hours`: its row in one transaction per image, then its file
 /// unless a profile picture or tag icon still uses the same bytes.
 ///
 /// # Errors
@@ -118,6 +118,12 @@ pub async fn cleanup_orphan_images(
         .select((images::id, images::hash))
         .order(images::id)
         .load(&mut conn)
+        .await?;
+
+    // Releases older than the grace period no longer protect anything.
+    diesel::delete(image_releases::table)
+        .filter(image_releases::released_at.lt(cutoff(grace_hours)))
+        .execute(&mut conn)
         .await?;
 
     let mut report = CleanupReport::default();
@@ -147,17 +153,24 @@ pub async fn cleanup_orphan_images(
     Ok(report)
 }
 
+/// Database time minus the grace period (an `i32`, so formatting it is safe).
+fn cutoff(grace_hours: i32) -> diesel::expression::SqlLiteral<Timestamptz> {
+    sql::<Timestamptz>(&format!("now() - make_interval(hours => {grace_hours})"))
+}
+
 /// The cleanup rule for `images` rows: unreferenced and past the grace period.
 #[allow(clippy::type_complexity)]
 fn orphaned(
     grace_hours: i32,
 ) -> Box<dyn BoxableExpression<images::table, diesel::pg::Pg, SqlType = diesel::sql_types::Bool>> {
-    let cutoff = sql::<Timestamptz>("now() - make_interval(hours => ")
-        .bind::<Integer, _>(grace_hours)
-        .sql(")");
     Box::new(
-        images::last_used_at
-            .lt(cutoff)
+        images::uploaded_at
+            .lt(cutoff(grace_hours))
+            .and(not(exists(
+                image_releases::table
+                    .filter(image_releases::image_id.eq(images::id))
+                    .filter(image_releases::released_at.ge(cutoff(grace_hours))),
+            )))
             .and(not(exists(
                 recipe_images::table.filter(recipe_images::image_id.eq(images::id)),
             )))
@@ -182,9 +195,8 @@ async fn remove_orphan(
         // Same order as uploads and `DELETE /images`: hash lock, then the
         // row lock. A row another transaction holds (e.g. a recipe save
         // attaching it, whose foreign-key check takes a key-share lock) is
-        // skipped until the next run instead of waited for: the release
-        // triggers of 017 lock image rows without the hash lock, so
-        // waiting here could deadlock.
+        // skipped until the next run: once that save commits, the image is
+        // referenced; waiting would only stall the run.
         lock_image_hash(conn, hash).await?;
         let locked = images::table
             .find(id)
