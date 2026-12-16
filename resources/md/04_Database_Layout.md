@@ -237,6 +237,7 @@ CREATE TABLE recipes (
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     nutrition        JSONB,                                -- per serving, NULL = none (009)
+    sync_version     BIGINT      NOT NULL DEFAULT 1,       -- 025, delta sync, maintained by triggers
     size_note        TEXT                                  -- TagText reference size or form, display only (026)
 );
 
@@ -245,6 +246,21 @@ CREATE INDEX idx_recipes_main_image ON recipes(main_image_id);  -- 017, orphan c
 ```
 
 > `updated_at` is bumped only on **content** changes (name, sections, ingredients, etc.) — not on permission/sharing changes.
+
+> `sync_version` (025, Foodly-FE #624) grows with every change visible in `GET /recipes/:id` for any user, maintained
+> only by triggers so no write path can forget it:
+> - `recipes_bump_sync_version` (BEFORE UPDATE, row): any changed column, unless the statement already moves
+>   `sync_version` itself.
+> - Statement triggers with transition tables (`<table>_sync_version_ins/_upd/_del`, one bump per recipe and
+>   statement) on `sections`, `recipe_tags`, `recipe_images`, `recipe_editors`, `recipe_viewers`, `recipe_groups`,
+>   `user_ratings` (by `recipe_id`) and `steps`, `recipe_ingredients` (by `section_id` → `sections.recipe_id`).
+> - `ingredients_bump_sync_version` / `images_bump_sync_version` (AFTER UPDATE, row): a real change of an
+>   ingredient's `name` or an image's `name`/`hash` bumps the recipes that show it; the catalog upserts re-running
+>   at every start change nothing.
+>
+> Not wired up on purpose: per-user tables outside the detail (`recipe_notes`, `recipe_comments`,
+> `user_category_recipes`, `recipe_public_links`) and `group_members` (it changes `myRole`/`myAccessSince` only,
+> which `GET /recipes/sync-state` reports per user). A table that later becomes part of the detail needs triggers too.
 
 ---
 
@@ -579,6 +595,7 @@ erDiagram
         bigint main_image_id FK
         timestamptz created_at
         timestamptz updated_at
+        bigint sync_version
     }
 
     sections {
@@ -783,6 +800,7 @@ src/db/migrations/
 ├── 022_ingredient_aliases.sql    -- one-off: more catalog aliases and Frühlingszwiebel "Stange" for databases from before #612
 ├── 023_recipe_ingredient_display_name.sql -- recipe_ingredients.display_name + check, index on ingredient_id, clearing triggers
 ├── 024_ingredient_saturated_fat.sql -- generated: ingredients.saturated_fat_100g + check, one-off fill from ingredients.json
+├── 025_recipe_sync_version.sql   -- recipes.sync_version + bump triggers on recipes, its child tables, ingredients.name, images.name
 └── 026_recipe_size_decimal.sql    -- recipes.size_number INT → NUMERIC(6,2) + check > 0 (once), recipes.size_note
 ```
 
