@@ -12641,7 +12641,9 @@ mod shopping {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 
         // Entries can be deleted while sources point at them, also when clearing them
-        // leaves equal sources behind (planned twice, added twice, merged into one item).
+        // leaves equal sources behind: planned twice, added twice and merged into one
+        // item with two entry sources, plus the same recipe without an entry.
+        let (butter, _) = ingredient(&app, &anna, "Butter").await;
         let mut entries = Vec::new();
         for _ in 0..2 {
             let (_, e) = call(
@@ -12654,23 +12656,25 @@ mod shopping {
             .await;
             entries.push(e["id"].as_i64().unwrap());
         }
+        let butter_line = |e: Option<i64>| {
+            json!([{ "name": "Butter", "ingredientId": butter, "amount": 100, "unit": "g",
+                     "recipeId": private, "mealPlanEntryId": e }])
+        };
         for e in &entries {
-            let (status, body) = add(
-                &app,
-                &anna,
-                id,
-                json!([{ "name": "Safran", "recipeId": private, "mealPlanEntryId": e }]),
-            )
-            .await;
+            let (status, body) = add(&app, &anna, id, butter_line(Some(*e))).await;
             assert_eq!(status, StatusCode::OK, "{body}");
         }
-        add(
-            &app,
-            &anna,
-            id,
-            json!([{ "name": "Safran", "recipeId": private }]),
-        )
-        .await;
+        let (status, body) = add(&app, &anna, id, butter_line(None)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let merged: Vec<&Value> = body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["name"] == "Butter")
+            .collect();
+        assert_eq!(merged.len(), 1, "{body}");
+        assert_eq!(merged[0]["amount"], 300.0);
+        assert_eq!(merged[0]["sources"].as_array().unwrap().len(), 3);
         for e in entries.iter().chain([&entry]) {
             let (status, body) = call(
                 &app,
@@ -12683,18 +12687,13 @@ mod shopping {
             assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
         }
         let (_, body) = call(&app, &anna, "GET", &format!("/shopping-lists/{id}"), None).await;
-        let safran: Vec<&Value> = body["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|i| i["name"] == "Safran")
-            .collect();
-        assert_eq!(safran.len(), 4, "free-text items are separate lines");
-        for item in safran {
-            for source in item["sources"].as_array().unwrap() {
-                assert!(source["mealPlanEntryId"].is_null());
-            }
-            assert!(item["sources"].as_array().unwrap().len() <= 1, "{item}");
+        for item in body["items"].as_array().unwrap() {
+            assert_eq!(
+                item["sources"],
+                json!([{ "recipeId": private, "recipeName": "Annas Geheimrezept",
+                         "mealPlanEntryId": null }]),
+                "equal sources show once: {item}"
+            );
         }
 
         // Deleting the recipe removes the source, the item stays.
