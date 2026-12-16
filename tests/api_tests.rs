@@ -10230,6 +10230,12 @@ mod admin {
             serde_json::json!([line("Feenstaub"), line("feenstaub")]),
         )
         .await;
+        // Older data may hold untrimmed text: SQL trims and collapses it for spelling and key.
+        exec_sql(
+            &state,
+            "UPDATE recipe_ingredients SET text = '  feenstaub ' WHERE text = 'feenstaub'",
+        )
+        .await;
         let (_, texts) = call(&app, &admin, "GET", "/ingredient-texts", None).await;
         assert_eq!(texts["data"][0]["text"], "Feenstaub");
         assert_eq!(texts["data"][0]["recipes"], 1);

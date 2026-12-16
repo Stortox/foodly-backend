@@ -19,8 +19,8 @@ pub struct AdminIngredientText {
     /// only; the FE passes it on unchanged and the catalog migrations match
     /// on the same expression, so JS and Postgres lowercasing cannot differ.
     pub key: String,
-    /// The most frequent spelling (trimmed, spaces collapsed); ties
-    /// alphabetically.
+    /// The most frequent spelling (trimmed, spaces collapsed); ties by byte
+    /// order, so uppercase first.
     pub text: String,
     pub lines: i64,
     /// Distinct recipes among the lines.
@@ -71,7 +71,7 @@ pub async fn ingredient_texts(
 ) -> Result<Json<AdminList<AdminIngredientText>>, AppError> {
     let mut conn = state.pool.get().await?;
     let rows: Vec<TextRow> = diesel::sql_query(
-        r"WITH line AS (
+        r#"WITH line AS (
               SELECT s.recipe_id,
                      regexp_replace(btrim(ri.text), '\s+', ' ', 'g') AS spelling,
                      lower(regexp_replace(btrim(ri.text), '\s+', ' ', 'g')) AS key,
@@ -87,7 +87,9 @@ pub async fn ingredient_texts(
           spelling AS (
               SELECT DISTINCT ON (key) key, spelling
               FROM (SELECT key, spelling, count(*) AS n FROM line GROUP BY key, spelling) x
-              ORDER BY key, n DESC, spelling
+              -- Ties differ only in case; byte order (uppercase first) keeps it independent of
+              -- the database collation.
+              ORDER BY key, n DESC, spelling COLLATE "C"
           ),
           unit AS (
               SELECT key, unit, n,
@@ -101,7 +103,7 @@ pub async fn ingredient_texts(
           JOIN spelling sp ON sp.key = t.key
           JOIN unit u ON u.key = t.key AND u.rank <= 3
           GROUP BY t.key, sp.spelling, t.lines, t.recipes
-          ORDER BY t.lines DESC, t.key",
+          ORDER BY t.lines DESC, t.key"#,
     )
     .load(&mut conn)
     .await?;

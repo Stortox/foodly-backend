@@ -1609,7 +1609,7 @@ free texts or catalog entries).
   ```
   `key` = `lower(regexp_replace(btrim(text), '\s+', ' ', 'g'))`, computed in SQL only: the FE passes it on unchanged
   into the catalog change list and the migrations match lines with the same expression. `text` is the most frequent
-  spelling (trimmed, spaces collapsed; ties alphabetically), `recipes` the distinct recipes among the lines, `units`
+  spelling (trimmed, spaces collapsed; ties by byte order, uppercase first), `recipes` the distinct recipes among the lines, `units`
   the three most used units by lines (`lower(btrim(unit))` without one trailing `.`, blank = `null`; ties by unit,
   `null` last).
 - **`GET /admin/ingredient-usage`** — lines and distinct recipes per linked catalog entry, only entries in use, sorted
