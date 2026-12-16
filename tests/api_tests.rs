@@ -8341,8 +8341,10 @@ mod free_tags {
         assert_eq!(json["tags"], serde_json::json!(["Low  Carb", "Low Carb"]));
     }
 
+    /// Tags are global (#694): every used tag shows with its total count,
+    /// whoever can see the recipes; `ownCount` stays per user.
     #[tokio::test]
-    async fn list_shows_only_visible_and_curated_tags() {
+    async fn list_counts_all_recipes_of_all_users() {
         let state = test_state().await;
         let app = app(state.clone());
         let (token_a, _) = register_test_user(&app, "A", "a@example.com", "password123").await;
@@ -8362,17 +8364,21 @@ mod free_tags {
             StatusCode::OK
         );
 
+        // B cannot see A's private recipe, but sees the tag and its count.
+        let expected = [("Curated".into(), 0, 0), ("Geheim".into(), 1, 0)];
+        assert_eq!(list(&app, &token_b, "").await, expected);
         assert_eq!(
             list(&app, &token_a, "").await,
             [("Curated".into(), 0, 0), ("Geheim".into(), 1, 1)]
         );
-        assert_eq!(list(&app, &token_b, "").await, [("Curated".into(), 0, 0)]);
+        // The response names no recipe and no user.
+        let (_, json) = send_json(&app, "GET", "/api/v1/tags", Some(&token_b), None).await;
+        let keys: Vec<&String> = json["data"][1].as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["id", "ownCount", "recipeCount", "svg"]);
 
+        // Sharing no longer changes the numbers.
         add_recipe_member(&state, "recipe_viewers", private, uid_b).await;
-        assert_eq!(
-            list(&app, &token_b, "").await,
-            [("Curated".into(), 0, 0), ("Geheim".into(), 1, 0)]
-        );
+        assert_eq!(list(&app, &token_b, "").await, expected);
 
         // B's own recipe with the same tag (other spelling) counts as own.
         let own_b = create_test_recipe(&app, &token_b, "Own").await["id"]
@@ -8388,8 +8394,25 @@ mod free_tags {
         );
         assert_eq!(
             list(&app, &token_a, "").await,
-            [("Curated".into(), 0, 0), ("Geheim".into(), 1, 1)]
+            [("Curated".into(), 0, 0), ("Geheim".into(), 2, 1)]
         );
+
+        // Deleting lowers the count; a tag without recipes and icon disappears.
+        for (token, id) in [(&token_b, own_b), (&token_a, private)] {
+            let (status, _) = send_json(
+                &app,
+                "DELETE",
+                &format!("/api/v1/recipes/{id}"),
+                Some(token),
+                None,
+            )
+            .await;
+            assert!(status.is_success());
+            if id == own_b {
+                assert_eq!(list(&app, &token_b, "").await, expected);
+            }
+        }
+        assert_eq!(list(&app, &token_b, "").await, [("Curated".into(), 0, 0)]);
     }
 
     #[tokio::test]
@@ -8401,12 +8424,13 @@ mod free_tags {
         let uid_a = user_id(&state, "a@example.com").await;
         exec_sql(&state, "INSERT INTO tags (id, svg) VALUES ('Aaa', 'abc')").await;
 
-        // A: "Mine" on one own recipe; B shares two recipes tagged "Shared"
+        // A: "Mine" on one own recipe; B has two private recipes tagged "Shared"
         // and one tagged "Both", which A also uses once.
         for (token, tags, share) in [
             (&token_a, vec!["Mine", "Both"], false),
-            (&token_b, vec!["Shared", "Both"], true),
-            (&token_b, vec!["Shared"], true),
+            // Not shared with A: counts include recipes A cannot see (#694).
+            (&token_b, vec!["Shared", "Both"], false),
+            (&token_b, vec!["Shared"], false),
         ] {
             let id = create_test_recipe(&app, token, "R").await["id"]
                 .as_i64()
