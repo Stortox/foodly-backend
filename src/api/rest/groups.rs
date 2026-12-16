@@ -1,13 +1,13 @@
 //! Groups (decision F1 a): a group is a list of people for sharing quickly.
-//! Owner and members see it; only the owner changes or deletes it. Others get
-//! 404, so group ids don't leak.
+//! Owner and members see it; only the owner changes or deletes it, a member
+//! can only leave. Others get 404, so group ids don't leak.
 use std::collections::{HashMap, HashSet};
 
 use axum::{
     Extension, Json, Router,
     extract::{Path, State},
     http::StatusCode,
-    routing::get,
+    routing::{delete, get},
 };
 use diesel::prelude::*;
 use diesel::result::OptionalExtension;
@@ -27,6 +27,7 @@ pub fn router() -> Router<AppState> {
             "/{id}",
             get(get_group).put(update_group).delete(delete_group),
         )
+        .route("/{id}/members/me", delete(leave_group))
 }
 
 /// Dedupes `ids` (first occurrence wins) and rejects with 422: more than `max`
@@ -297,5 +298,33 @@ async fn delete_group(
         Ok(())
     })
     .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// A member removes themselves. Recipe access stays: a group grants none by
+/// itself, shares made through it are individual editor/viewer entries.
+async fn leave_group(
+    State(state): State<AppState>,
+    Extension(u_id): Extension<i64>,
+    Path(g_id): Path<i64>,
+) -> Result<StatusCode, AppError> {
+    let mut conn = state.pool.get().await?;
+    let (_, owner) = visible_group(&mut conn, g_id, u_id).await?;
+    if owner == u_id {
+        return Err(AppError::Conflict(
+            "The owner cannot leave the group, only delete it".into(),
+        ));
+    }
+    let removed = diesel::delete(
+        group_members::table
+            .filter(group_members::group_id.eq(g_id))
+            .filter(group_members::user_id.eq(u_id)),
+    )
+    .execute(&mut conn)
+    .await?;
+    // Lost a race with the owner removing us or deleting the group.
+    if removed == 0 {
+        return Err(AppError::NotFound("Group not found".into()));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
