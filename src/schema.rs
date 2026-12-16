@@ -84,6 +84,7 @@ diesel::table! {
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
         nutrition -> Nullable<Jsonb>,
+        sync_version -> BigInt,
     }
 }
 
