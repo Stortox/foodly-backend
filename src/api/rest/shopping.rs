@@ -98,7 +98,9 @@ fn normalize_opt(field: &str, value: Option<&str>, max: usize) -> Result<Option<
 
 /// What NUMERIC(12,3) stores of `amount` must be above 0 and fit.
 fn check_amount(amount: f64) -> Result<(), AppError> {
-    if amount.is_finite() && (0.0005..1e9).contains(&amount) {
+    // Checked as stored: NUMERIC(12,3) rounds, so 999999999.9995 would become 1e9 and overflow.
+    let stored = (amount * 1000.0).round() / 1000.0;
+    if stored.is_finite() && stored > 0.0 && stored < 1e9 {
         Ok(())
     } else {
         Err(AppError::Unprocessable(
@@ -183,9 +185,10 @@ async fn accessible_list(
     match (user_id, group_id) {
         (Some(owner), _) if owner == u_id => Ok(version),
         (None, Some(g_id)) => {
-            visible_group(conn, g_id, u_id)
-                .await
-                .map_err(|_| list_not_found())?;
+            visible_group(conn, g_id, u_id).await.map_err(|e| match e {
+                AppError::NotFound(_) => list_not_found(),
+                other => other,
+            })?;
             Ok(version)
         }
         _ => Err(list_not_found()),
@@ -906,7 +909,16 @@ async fn clear_checked(
 
 #[cfg(test)]
 mod tests {
-    use super::merged;
+    use super::{check_amount, merged};
+
+    #[test]
+    fn amounts_are_checked_as_stored() {
+        assert!(check_amount(999_999_999.999_f64).is_ok());
+        assert!(check_amount(999_999_999.999_5).is_err(), "rounds to 1e9");
+        assert!(check_amount(0.0005).is_ok());
+        assert!(check_amount(0.0004).is_err(), "rounds to 0");
+        assert!(check_amount(f64::NAN).is_err());
+    }
 
     #[test]
     fn merge_rules() {
