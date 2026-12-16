@@ -1507,9 +1507,8 @@ Global, read-only catalogs. The frontend loads these once at startup (`CatalogPr
 
 ### `GET /api/v1/tags`
 
-List the tags the user may see: **curated** tags (those with an icon) and tags on recipes the user can see as
-owner, editor or viewer. Tags only on other people's recipes never show, and unused tags without an icon drop
-out of the list.
+List all tags: **curated** tags (those with an icon) and every tag on any recipe of any user (Foodly-FE #694, global
+like hashtags). Unused tags without an icon drop out of the list.
 
 **Query:** `sort` — `name` (default, by `id`) or `usage` (`ownCount` desc, then `recipeCount` desc, then `id`).
 Any other value: `422 Unprocessable`.
@@ -1525,8 +1524,11 @@ Any other value: `422 Unprocessable`.
 ```
 
 > `tag.id` **is** the display name (e.g. `"Hauptgericht"`), unique case-insensitively. `svg` is a hash/filename of an
-> optional icon SVG, or `null`. `recipeCount` counts the recipes with this tag the user can see, `ownCount` the
-> user's own among them. Tags are created by recipe saves (see [`POST /api/v1/recipes`](#post-apiv1recipes)).
+> optional icon SVG, or `null`. Tags are global, like hashtags (Foodly-FE #694): the list holds every tag with an icon
+> and every tag used on **any** recipe of any user. `recipeCount` counts **all** recipes with this tag, whether or not
+> the user can see them; `ownCount` the user's own among them. Only names and numbers are shown, never which recipes or
+> whose. A tag without icon disappears with its last recipe. Tags are created by recipe saves (see
+> [`POST /api/v1/recipes`](#post-apiv1recipes)).
 
 ---
 
@@ -1760,7 +1762,7 @@ server → client (event):    { type: string, payload?: unknown }   // no id
 | `recipes.list`     | request      | List accessible recipes (preview data)                                              |
 | `recipes.get`      | request      | Get full recipe by ID                                                               |
 | `categories.list`  | request      | List user's categories                                                              |
-| `tags.list`        | request      | List visible tags                                                                   |
+| `tags.list`        | request      | List tags                                                                           |
 | `ingredients.list` | request      | List ingredient catalog                                                             |
 | `users.list`       | request      | List all users (for catalog/invite dropdown, deprecated in favor of `users.search`) |
 | `users.search`     | request      | Search users by name for invite dropdowns                                           |
@@ -1934,7 +1936,7 @@ CORS_ALLOWED_ORIGINS=https://app.example.com
 | `GET`    | `/api/v1/admin/invites`               | admin | List invite codes                                |
 | `POST`   | `/api/v1/admin/invites`               | admin | Create invite codes                              |
 | `DELETE` | `/api/v1/admin/invites/:code`         | admin | Delete unused invite code                        |
-| `GET`    | `/api/v1/tags`                        | yes  | List visible tags with usage counts              |
+| `GET`    | `/api/v1/tags`                        | yes  | List tags with usage counts                      |
 | `GET`    | `/api/v1/tags/:id/icon`               | yes  | Get tag SVG icon                                 |
 | `GET`    | `/api/v1/ingredients`                 | yes  | List ingredient catalog                          |
 | `POST`   | `/api/v1/images`                      | yes  | Upload image (records owner)                     |

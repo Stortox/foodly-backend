@@ -59,9 +59,11 @@ struct TagRow {
     own_count: i64,
 }
 
-/// Curated tags (with an icon) and tags on recipes the user can see as owner,
-/// editor or viewer, so tags of other people's private recipes never show.
-/// Ordered by name, or with `sort=usage` by own use, then all visible use.
+/// Curated tags (with an icon) and every tag used on any recipe. Tags are
+/// global like hashtags (Foodly-FE #694): `recipeCount` counts all recipes
+/// with the tag, whoever owns them and whether the user can see them; only
+/// the numbers are shown, never which recipes. `ownCount` is the user's own.
+/// Ordered by name, or with `sort=usage` by own use, then total use.
 async fn list_tags(
     State(state): State<AppState>,
     Extension(user_id): Extension<i64>,
@@ -84,8 +86,7 @@ async fn list_tags(
                 count(r.id) FILTER (WHERE r.owner_id = $1) AS own_count \
          FROM tags t \
          LEFT JOIN recipe_tags rt ON rt.tag_id = t.id \
-         LEFT JOIN recipes r ON r.id = rt.recipe_id AND EXISTS ( \
-             SELECT 1 FROM recipe_access a WHERE a.recipe_id = r.id AND a.user_id = $1) \
+         LEFT JOIN recipes r ON r.id = rt.recipe_id \
          GROUP BY t.id, t.svg \
          HAVING t.svg IS NOT NULL OR count(r.id) > 0 \
          ORDER BY {order}"

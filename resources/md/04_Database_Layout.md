@@ -562,7 +562,7 @@ The single source of a user's effective role on a recipe: one row per `(recipe_i
 `role` (`owner` > `editor` > `viewer`, highest path wins) and `since` (earliest access over all paths). Paths are
 the owner (`recipes.created_at`), `recipe_editors`/`recipe_viewers` (`added_at`) and, for every `recipe_groups` row,
 the group owner (share `added_at`) and each member (later of share and membership `added_at`). Every access check,
-`GET /recipes`, `POST /recipes/search` (visibility, `accessRights`, `accessSince`), the tag counts and the category
+`GET /recipes`, `POST /recipes/search` (visibility, `accessRights`, `accessSince`) and the category
 assignment check read this view.
 
 ---
