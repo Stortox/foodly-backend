@@ -270,7 +270,7 @@ async fn fetch_list(
     .await?;
     // Sources in insertion order would need a column; recipe id order is stable.
     let sources: Vec<SourceRow> = diesel::sql_query(
-        "SELECT s.item_id, s.recipe_id, s.meal_plan_entry_id,
+        "SELECT DISTINCT s.item_id, s.recipe_id, s.meal_plan_entry_id,
                 CASE WHEN ra.user_id IS NOT NULL THEN r.name END AS recipe_name
          FROM shopping_list_item_sources s
          JOIN shopping_list_items i ON i.id = s.item_id
@@ -606,6 +606,8 @@ async fn add_item(
                 (c.amount, c.unit.as_deref()),
                 (item.amount, item.unit.as_deref()),
             )
+            // A sum the column cannot hold stays a separate line instead of failing.
+            .filter(|(amount, _)| amount.is_none_or(|a| check_amount(a).is_ok()))
             .map(|(amount, unit)| (c.id, amount, unit))
         })
     } else {
@@ -661,9 +663,11 @@ async fn add_item(
 
     if let Some(recipe_id) = item.recipe_id {
         diesel::sql_query(
+            // NULLs are distinct in the unique key; the list lock makes this check race-free.
             "INSERT INTO shopping_list_item_sources (item_id, recipe_id, meal_plan_entry_id)
-             VALUES ($1, $2, $3)
-             ON CONFLICT ON CONSTRAINT shopping_list_item_sources_unique DO NOTHING",
+             SELECT $1, $2, $3 WHERE NOT EXISTS (
+                 SELECT 1 FROM shopping_list_item_sources
+                 WHERE item_id = $1 AND recipe_id = $2 AND meal_plan_entry_id IS NOT DISTINCT FROM $3)",
         )
         .bind::<BigInt, _>(item_id)
         .bind::<BigInt, _>(recipe_id)

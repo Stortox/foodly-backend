@@ -12324,6 +12324,16 @@ mod shopping {
             7,
             "nothing of a rejected batch"
         );
+
+        // A sum the column cannot hold becomes a second line, not an error.
+        let big =
+            json!([{ "name": "Milch", "ingredientId": milk, "amount": 600_000_000, "unit": "ml" }]);
+        add(&app, &anna, id, big.clone()).await;
+        let (status, body) = add(&app, &anna, id, big).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // The first merges into the open 750 ml, the second would overflow.
+        assert_eq!(body["items"].as_array().unwrap().len(), 8);
+        assert_eq!(body["items"][1]["amount"], 600_000_750);
     }
 
     #[tokio::test]
@@ -12629,6 +12639,63 @@ mod shopping {
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Entries can be deleted while sources point at them, also when clearing them
+        // leaves equal sources behind (planned twice, added twice, merged into one item).
+        let mut entries = Vec::new();
+        for _ in 0..2 {
+            let (_, e) = call(
+                &app,
+                &anna,
+                "POST",
+                "/meal-plan/entries",
+                Some(json!({ "date": "2026-12-22", "meal": "lunch", "recipeId": private })),
+            )
+            .await;
+            entries.push(e["id"].as_i64().unwrap());
+        }
+        for e in &entries {
+            let (status, body) = add(
+                &app,
+                &anna,
+                id,
+                json!([{ "name": "Safran", "recipeId": private, "mealPlanEntryId": e }]),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        add(
+            &app,
+            &anna,
+            id,
+            json!([{ "name": "Safran", "recipeId": private }]),
+        )
+        .await;
+        for e in entries.iter().chain([&entry]) {
+            let (status, body) = call(
+                &app,
+                &anna,
+                "DELETE",
+                &format!("/meal-plan/entries/{e}"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        }
+        let (_, body) = call(&app, &anna, "GET", &format!("/shopping-lists/{id}"), None).await;
+        let safran: Vec<&Value> = body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["name"] == "Safran")
+            .collect();
+        assert_eq!(safran.len(), 4, "free-text items are separate lines");
+        for item in safran {
+            for source in item["sources"].as_array().unwrap() {
+                assert!(source["mealPlanEntryId"].is_null());
+            }
+            assert!(item["sources"].as_array().unwrap().len() <= 1, "{item}");
+        }
 
         // Deleting the recipe removes the source, the item stays.
         let (_, before) = call(&app, &anna, "GET", &format!("/shopping-lists/{id}"), None).await;
