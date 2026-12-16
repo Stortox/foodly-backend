@@ -1,6 +1,6 @@
 -- Canonical tag spellings (Foodly-FE #714): renaming a tag (its id is the name) carries its
 -- recipe_tags rows along. The renaming itself is a one-off in Rust right after the migrations
--- (`canonicalize_tags` in src/db/mod.rs, claim `028_canonical_tags`), so it uses the same
+-- (`canonicalize_tags` in src/db/mod.rs, claim `029_canonical_tags`), so it uses the same
 -- `canonical_tag_name` as recipe saves instead of SQL `lower()`/`upper()`, which follow the
 -- database's locale and may leave umlauts alone.
 

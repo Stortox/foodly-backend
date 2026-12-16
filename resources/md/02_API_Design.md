@@ -778,9 +778,10 @@ Create a new recipe. The authenticated user becomes the `owner`.
 > 1. Normalize as above.
 > 2. Every word (separated by spaces) lowercase, except a word of 2 to 4 letters written all in capitals, which stays
 >    (`BBQ`, `XXL`, `SÜSS`). A word with anything but letters is never kept (`5MIN` → `5min`; `LOW-CARB` is one word →
->    `low-carb`). Not when every word with letters of a longer name is in capitals: that is shouting, not
->    abbreviations (`LOW CARB` → `Low carb`).
-> 3. The first letter that starts a word part (not right after a letter or digit) uppercase.
+>    `low-carb`). Not when every word of 2 or more letters of a longer name is in capitals: that is shouting, not
+>    abbreviations (`LOW CARB` → `Low carb`; `x BBQ` → `X BBQ`, which stays as it is).
+> 3. The first letter that starts a word part (not right after a letter or digit) uppercase, unless its capital is
+>    more than one character (`ß`).
 >
 > | Input | Canonical | Input | Canonical |
 > |---|---|---|---|
@@ -792,8 +793,11 @@ Create a new recipe. The authenticated user becomes the `owner`.
 > | `5 minuten` | `5 Minuten` | `5MIN` | `5min` |
 > | `(vegan)` | `(Vegan)` | `#meal  PREP` | `Meal PREP` |
 >
-> An existing tag is matched case-insensitively and keeps its spelling, so for abbreviations the first spelling still
-> decides (`Bbq` exists → `BBQ` maps to `Bbq`). Migration 028 renamed every existing tag without an icon to its
+> An existing tag is matched case-insensitively and keeps its spelling, except that **the abbreviation form always
+> wins**: an entry whose canonical form differs from an existing tag without an icon only in words of 2 to 4 letters
+> written in capitals renames that tag (`Bbq` exists, `BBQ` is saved → the tag becomes `BBQ` for every recipe, whose
+> `syncVersion` moves); the other way round (`bbq` against `BBQ`) the tag stays `BBQ`. So the result does not depend on
+> the order of saves. Curated tags are never renamed. Migration 029 renamed every existing tag without an icon to its
 > canonical spelling once (see `04_Database_Layout.md`).
 
 ---
