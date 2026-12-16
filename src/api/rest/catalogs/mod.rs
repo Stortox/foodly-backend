@@ -80,10 +80,12 @@ async fn list_tags(
     let search = query
         .q
         .as_deref()
-        .map(|q| normalize_tag(q).to_lowercase())
+        .map(normalize_tag)
         .filter(|q| !q.is_empty());
+    // `limit` belongs to the search, `sort` to the plain list; each is only
+    // checked where it applies.
     let limit = query.limit.unwrap_or(TAG_SEARCH_DEFAULT_LIMIT);
-    if !(1..=TAG_SEARCH_MAX_LIMIT).contains(&limit) {
+    if search.is_some() && !(1..=TAG_SEARCH_MAX_LIMIT).contains(&limit) {
         return Err(AppError::Unprocessable(format!(
             "limit must be between 1 and {TAG_SEARCH_MAX_LIMIT}"
         )));
@@ -91,6 +93,7 @@ async fn list_tags(
     let order = match query.sort.as_deref() {
         None | Some("name") => "t.id",
         Some("usage") => "own_count DESC, recipe_count DESC, t.id",
+        Some(_) if search.is_some() => "t.id",
         Some(other) => {
             return Err(AppError::Unprocessable(format!(
                 "sort must be one of name, usage (got {other:?})"
@@ -115,12 +118,12 @@ async fn list_tags(
         // "Low  Carb" are found by "low c".
         diesel::sql_query(format!(
             "SELECT id, svg, recipe_count, own_count FROM ( \
-                 SELECT c.*, lower(regexp_replace(regexp_replace(btrim(c.id), '\\s+', ' ', 'g'), '^#', '')) AS n \
+                 SELECT c.*, lower(regexp_replace(btrim(regexp_replace(btrim(c.id), '^#', '')), '\\s+', ' ', 'g')) AS n \
                  FROM ({counts}) c \
                  WHERE c.svg IS NOT NULL OR c.recipe_count > 0 \
              ) m \
-             WHERE strpos(m.n, $2) > 0 \
-             ORDER BY strpos(m.n, $2) = 1 DESC, recipe_count DESC, id \
+             WHERE strpos(m.n, lower($2)) > 0 \
+             ORDER BY strpos(m.n, lower($2)) = 1 DESC, recipe_count DESC, id \
              LIMIT $3"
         ))
         .bind::<BigInt, _>(user_id)

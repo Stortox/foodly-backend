@@ -1611,10 +1611,11 @@ With `q` (Foodly-FE #694, option A): a **search over all tags of all users**, vi
 `q` is normalized like a tag (trimmed, whitespace collapsed, one leading `#` removed) and matched case-insensitively
 against the normalized tag name: names that start with `q` come first, then names that contain it; within each, by
 `recipeCount` desc, then `id`. `limit` (default 10, 1–50, otherwise `422`) caps the results; `sort` is ignored. An
-empty `q` is the plain list. Unused tags without an icon are not found.
+empty `q` is the plain list. `limit` only applies to the search and `sort` only to the plain list (an invalid `sort`
+is `422` there). Unused tags without an icon are not found.
 
 **Query:** `q`, `limit` (see above); `sort` — `name` (default, by `id`) or `usage` (`ownCount` desc, then
-`recipeCount` desc, then `id`). Any other `sort` value: `422 Unprocessable`.
+`recipeCount` desc, then `id`).
 
 **Response `200 OK`:**
 ```json

@@ -8462,7 +8462,16 @@ mod free_tags {
             list(&app, &token_a, "?q=%20").await,
             [("Vegetarisch".into(), 0, 0)]
         );
-        for query in ["?q=veg&limit=0", "?q=veg&limit=51"] {
+        // Umlauts match case-insensitively; `limit` only counts for the search,
+        // an unknown `sort` only for the plain list.
+        exec_sql(&state, "INSERT INTO tags (id, svg) VALUES ('Äpfel', 'abc')").await;
+        assert_eq!(
+            list(&app, &token_a, "?q=%C3%A4p").await,
+            [("Äpfel".into(), 0, 0)]
+        );
+        assert_eq!(list(&app, &token_a, "?q=veg&sort=x&limit=1").await.len(), 1);
+        assert_eq!(list(&app, &token_a, "?limit=100").await.len(), 2);
+        for query in ["?q=veg&limit=0", "?q=veg&limit=51", "?sort=x"] {
             let (status, _) = send_json(
                 &app,
                 "GET",
