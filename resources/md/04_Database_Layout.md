@@ -361,14 +361,23 @@ CREATE TABLE recipe_ingredients (
     amount        TEXT,               -- quantity as string (e.g. "500", "2-3")
     amount_prefix TEXT,               -- prefix before amount (e.g. "ca.")
     unit          TEXT,               -- unit string (e.g. "g", "EL")
-    position      INT    NOT NULL DEFAULT 0
+    position      INT    NOT NULL DEFAULT 0,
+    display_name  TEXT,               -- 023: alias the line was entered with, NULL = catalog name
+    CONSTRAINT recipe_ingredients_display_name_check
+        CHECK (display_name IS NULL OR ingredient_id IS NOT NULL)
 );
 
 CREATE INDEX idx_recipe_ingredients_section ON recipe_ingredients(section_id);
+CREATE INDEX idx_recipe_ingredients_ingredient ON recipe_ingredients(ingredient_id);  -- 023
 ```
 
 > `ingredient_id` uses `ON DELETE SET NULL`: if a catalog ingredient is ever
 > removed, the recipe line degrades to freetext rather than being deleted.
+>
+> `display_name` (023, Foodly-FE #607) is always an alias of the linked entry in the catalog's spelling; the API checks
+> it on write. Two triggers keep it that way: `recipe_ingredients_clear_display_name` clears it whenever
+> `ingredient_id` changes (including the `SET NULL` above), and `ingredient_aliases_clear_display_names` clears it when
+> its alias is deleted, renamed or moved (a change of case only takes the new spelling).
 
 ---
 
@@ -770,6 +779,7 @@ src/db/migrations/
 ├── 017_image_orphan_grace.sql    -- images.uploaded_at, image_releases + release triggers, indexes for the orphan cleanup
 │   …
 ├── 022_ingredient_aliases.sql    -- one-off: more catalog aliases and Frühlingszwiebel "Stange" for databases from before #612
+├── 023_recipe_ingredient_display_name.sql -- recipe_ingredients.display_name + check, index on ingredient_id, clearing triggers
 └── 024_ingredient_saturated_fat.sql -- generated: ingredients.saturated_fat_100g + check, one-off fill from ingredients.json
 ```
 
