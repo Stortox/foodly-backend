@@ -110,13 +110,15 @@ CREATE TABLE ingredients (
     salt_100g        NUMERIC(5,2),
     nutrition_source TEXT,
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()  -- set by trigger on UPDATE
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),  -- set by trigger on UPDATE
+    saturated_fat_100g NUMERIC(5,1)          -- 024; CHECK: >= 0 and <= fat_100g when both are set
 );
 CREATE UNIQUE INDEX ingredients_name_lower_key ON ingredients (lower(name));
 ```
 
 > Global catalog, curated server-side through migrations (002 created it, 014 extended it, 015 loads the
-> starter list from `resources/data/ingredients.json`, 022 adds aliases to existing databases, see `05_Ingredient_Catalog_Data.md`). Users cannot add entries.
+> starter list from `resources/data/ingredients.json`, 022 adds aliases to existing databases, 024 adds and fills
+> `saturated_fat_100g`, see `05_Ingredient_Catalog_Data.md`). Users cannot add entries.
 > NULL always means "unknown", never 0. `ingredients_values_check` rejects blank names, `weight_plural` without a
 > plural, non-positive density/piece weight and negative nutrition values.
 
@@ -767,7 +769,8 @@ src/db/migrations/
 ├── 016_rating_quarters.sql       -- user_ratings.rating (1–5) → rating_quarters (4–20), values × 4, once
 ├── 017_image_orphan_grace.sql    -- images.uploaded_at, image_releases + release triggers, indexes for the orphan cleanup
 │   …
-└── 022_ingredient_aliases.sql    -- one-off: more catalog aliases and Frühlingszwiebel "Stange" for databases from before #612
+├── 022_ingredient_aliases.sql    -- one-off: more catalog aliases and Frühlingszwiebel "Stange" for databases from before #612
+└── 024_ingredient_saturated_fat.sql -- generated: ingredients.saturated_fat_100g + check, one-off fill from ingredients.json
 ```
 
 CHECK constraints that may change later (e.g. the ingredient category list in 014) are dropped and re-added on every
