@@ -101,7 +101,8 @@
   "weightPlural": null,
   "category": "backzutaten",
   "aliases": [
-   "Gelatineblatt"
+   "Gelatineblatt",
+   "Gelatine"
   ],
   "densityGPerMl": null,
   "pieceWeightG": null,
@@ -611,7 +612,11 @@
   "weightPlural": null,
   "category": "backzutaten",
   "aliases": [
-   "Puddingpulver Vanille"
+   "Puddingpulver Vanille",
+   "Puddingpulver",
+   "Vanillepudding",
+   "Sahnepuddingpulver",
+   "Puddingpulver Sahne"
   ],
   "densityGPerMl": null,
   "pieceWeightG": null,
@@ -964,7 +969,8 @@
    "Semmel",
    "Schrippe",
    "Weck",
-   "Altbackenes Brötchen"
+   "Altbackenes Brötchen",
+   "Semmeln"
   ],
   "densityGPerMl": null,
   "pieceWeightG": 57.0,
@@ -1521,7 +1527,8 @@
    "Tortilla",
    "Wrap",
    "Tortillafladen",
-   "Tortilla-Wrap"
+   "Tortilla-Wrap",
+   "Wraps"
   ],
   "densityGPerMl": null,
   "pieceWeightG": 62.0,
@@ -3707,7 +3714,8 @@
    "Rote Chilischote",
    "Grüne Chilischote",
    "Thai-Chili",
-   "Vogelaugenchili"
+   "Vogelaugenchili",
+   "Chilli"
   ],
   "densityGPerMl": null,
   "pieceWeightG": 10.0,
@@ -3889,7 +3897,8 @@
   "aliases": [
    "Lauchzwiebel",
    "Frühlingslauch",
-   "Jungzwiebel"
+   "Jungzwiebel",
+   "Lauchzwiebeln"
   ],
   "densityGPerMl": null,
   "pieceWeightG": 15.0,
@@ -3897,6 +3906,10 @@
    {
     "unit": "Bd.",
     "grams": 120.0
+   },
+   {
+    "unit": "Stange",
+    "grams": 15.0
    }
   ],
   "nutritionPer100g": {
@@ -4317,7 +4330,8 @@
    "Mohrrübe",
    "Gelbe Rübe",
    "Rüebli",
-   "Wurzel"
+   "Wurzel",
+   "Möhren"
   ],
   "densityGPerMl": null,
   "pieceWeightG": 80.0,
@@ -4416,7 +4430,8 @@
   "category": "gemuese",
   "aliases": [
    "Knoblauchzehe",
-   "Knofi"
+   "Knofi",
+   "Knoblauchzehen"
   ],
   "densityGPerMl": 0.57,
   "pieceWeightG": null,
@@ -4779,7 +4794,8 @@
    "Rote Paprika",
    "Gelbe Paprika",
    "Grüne Paprika",
-   "Gemüsepaprika"
+   "Gemüsepaprika",
+   "Paprikaschoten"
   ],
   "densityGPerMl": null,
   "pieceWeightG": 160.0,
@@ -8083,7 +8099,8 @@
   "category": "gewuerze",
   "aliases": [
    "Nelke",
-   "Nelke ganz"
+   "Nelke ganz",
+   "Nelken"
   ],
   "densityGPerMl": null,
   "pieceWeightG": 0.1,
@@ -8438,7 +8455,8 @@
    "Paprikapulver",
    "Paprika edelsüß",
    "Paprikapulver süß",
-   "Paprikapulver mild"
+   "Paprikapulver mild",
+   "Paprikagewürz"
   ],
   "densityGPerMl": 0.46,
   "pieceWeightG": null,
@@ -9039,7 +9057,8 @@
   "weightPlural": null,
   "category": "huelsenfruechte",
   "aliases": [
-   "Kichererbsen aus dem Glas"
+   "Kichererbsen aus dem Glas",
+   "Kichererbsen"
   ],
   "densityGPerMl": 0.64,
   "pieceWeightG": null,
@@ -10222,7 +10241,10 @@
   "plural": null,
   "weightPlural": null,
   "category": "milchprodukte_eier",
-  "aliases": [],
+  "aliases": [
+   "Creme fraiche",
+   "Crème fraiche"
+  ],
   "densityGPerMl": 1.0,
   "pieceWeightG": null,
   "unitWeights": [
@@ -10829,7 +10851,9 @@
   "category": "milchprodukte_eier",
   "aliases": [
    "Speisequark mager",
-   "Magertopfen"
+   "Magertopfen",
+   "Quark",
+   "Speisequark"
   ],
   "densityGPerMl": 1.05,
   "pieceWeightG": null,
@@ -16089,7 +16113,9 @@
   "plural": null,
   "weightPlural": null,
   "category": "zucker_suesses",
-  "aliases": [],
+  "aliases": [
+   "Gelierzucker"
+  ],
   "densityGPerMl": 0.84,
   "pieceWeightG": null,
   "unitWeights": [

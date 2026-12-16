@@ -4,9 +4,12 @@ The API is a versioned REST API (`/api/v1/...`). WebSockets will be integrated i
 a future phase for real-time live editing.
 
 All endpoints require a valid JWT in the `Authorization: Bearer <token>` header,
-except the public ones (`/health`, `/auth/register`, `/auth/login`, `/auth/refresh`, and
-`GET /images/:hash`). Responses use standard HTTP status codes and a consistent
+except the public ones (`/health`, `/auth/register`, `/auth/login`, `/auth/refresh`,
+`GET /images/:hash` and `GET /public/recipes/:token`). Responses use standard HTTP status codes and a consistent
 JSON error envelope.
+
+Every authenticated request also checks the account in the database: a token of a deleted account gets `401`,
+a token of an account an admin disabled gets `401` with code `ACCOUNT_DISABLED` (see [Admin](#admin)).
 
 ---
 
@@ -136,6 +139,7 @@ the same transaction. It can be renamed or deleted like any other category and i
 **Errors:**
 - `403 Forbidden` with `code: "INVITE_INVALID"` — `invite` mode and the code is missing, unknown or already used.
 - `403 Forbidden` with `code: "REGISTRATION_CLOSED"` — `closed` mode.
+- `403 Forbidden` with `code: "EMAIL_RESERVED"` — the email is in `ADMIN_EMAILS` (see [Admin](#admin)).
 - `409 Conflict` — email already registered.
 - `422 Unprocessable` — validation failure (missing fields, weak password, name longer than 60 characters,
   invalid email or longer than 254 characters, etc.).
@@ -169,7 +173,7 @@ Authenticate with credentials and receive a JWT token pair.
 ```
 
 **Errors:**
-- `401 Unauthorized` — invalid email or password.
+- `401 Unauthorized` — invalid email or password; code `ACCOUNT_DISABLED` when the password is right but an admin disabled the account.
 
 ---
 
@@ -276,9 +280,13 @@ Return the authenticated user's own profile. Used by the frontend `CatalogProvid
   "id": 1,
   "name": "Kolja",
   "email": "kolja@example.com",
-  "profilePicture": "a3f8c2..."
+  "profilePicture": "a3f8c2...",
+  "isAdmin": false
 }
 ```
+
+`isAdmin` is `true` when the user's current email is in `ADMIN_EMAILS` (see [Admin](#admin)). Only this endpoint
+carries it; login and profile updates return the user without it.
 
 ---
 
@@ -311,6 +319,7 @@ email stays the same.
 
 **Errors:**
 - `403 PASSWORD_REQUIRED` — email changes but `currentPassword` is missing.
+- `403 EMAIL_RESERVED` — the new email is in `ADMIN_EMAILS`; only an admin can assign it (see [Admin](#admin)).
 - `403 PASSWORD_INVALID` — `currentPassword` is wrong.
 - `422 Unprocessable` — name empty or longer than 60 characters, email invalid or too long.
 
@@ -495,7 +504,7 @@ Search and list recipes accessible to the authenticated user (owned + shared as 
   }
 }
 ```
-*(All fields are optional. Filters use strict AND logic where arrays are provided. The ID/string filter arrays (`categories`, `tags`, `ingredients`) accept at most **100** entries; the enum filter arrays (`accessRights`, `shareStates`) accept at most **10** entries (duplicates are deduped and there are only three variants each). Requests exceeding a cap are rejected with `422 Unprocessable` (`"categories accepts at most 100 entries"`, `"accessRights accepts at most 10 entries"`, etc.). `group` (a group id) keeps only recipes that **every person of the group** — its owner and all members — can access as owner, editor, or viewer ("recipes of the group", see [Groups](#groups)); it combines with all other filters and sorts, and `total` counts with it. A group the requesting user cannot see (neither owner nor member, or unknown) is rejected with `404 Not Found`. Sort fields are case-sensitive; the snake_case spellings `work_time`, `total_time`, `created_at` and `updated_at` are accepted as aliases of `workTime`, `totalTime`, `createdAt` and `updatedAt`. Every sort ends with `id ASC` as tie-breaker, so paging never repeats or skips a recipe. `rating` sorts by the average of all ratings (quarter steps count); recipes without a rating come last in **both** directions.)*
+*(All fields are optional. Filters use strict AND logic where arrays are provided. The ID/string filter arrays (`categories`, `tags`, `ingredients`) accept at most **100** entries; the enum filter arrays (`accessRights`, `shareStates`) accept at most **10** entries (duplicates are deduped and there are only three variants each). `accessRights` matches the user's **effective role** (`myRole`): a direct viewer who is editor through a group counts as `editor` only. `shareStates` counts direct and group shares: `shared` = has viewers or viewer groups, `collaborative` = has editors or editor groups, `private` = own recipe with neither. Requests exceeding a cap are rejected with `422 Unprocessable` (`"categories accepts at most 100 entries"`, `"accessRights accepts at most 10 entries"`, etc.). `group` (a group id) keeps only recipes **shared with that group** (as editor or viewer group, see [`PUT /recipes/:id/groups`](#put-apiv1recipesidgroups)); recipes shared with every person of the group one by one do not count, and a group of just its owner does not list all of the owner's recipes. *(This replaces decision F1 a, "shared with every person of the group", Foodly-FE #598.)* It combines with all other filters and sorts, and `total` counts with it. A group the requesting user cannot see (neither owner nor member, or unknown) is rejected with `404 Not Found`. Sort fields are case-sensitive; the snake_case spellings `work_time`, `total_time`, `created_at` and `updated_at` are accepted as aliases of `workTime`, `totalTime`, `createdAt` and `updatedAt`. Every sort ends with `id ASC` as tie-breaker, so paging never repeats or skips a recipe. `rating` sorts by the average of all ratings (quarter steps count); recipes without a rating come last in **both** directions.)*
 
 **Response `200 OK`:**
 ```json
@@ -506,6 +515,8 @@ Search and list recipes accessible to the authenticated user (owned + shared as 
       "owner": 1,
       "editors": [2],
       "viewers": [3],
+      "editorGroups": [4],
+      "viewerGroups": [],
       "name": "Spaghetti Bolognese",
       "tags": ["Hauptgericht", "Italienisch"],
       "source": "https://example.com/bolognese",
@@ -518,7 +529,8 @@ Search and list recipes accessible to the authenticated user (owned + shared as 
       "mainImage": { "id": 1, "hash": "a3f8c2d1e5...", "name": null },
       "createdAt": "2026-01-10T12:00:00+00:00",
       "updatedAt": "2026-03-15T09:30:00+00:00",
-      "myAccessSince": "2026-02-01T08:15:00+00:00"
+      "myAccessSince": "2026-02-01T08:15:00+00:00",
+      "myRole": "owner"
     }
   ],
   "cursor": "2",
@@ -526,9 +538,11 @@ Search and list recipes accessible to the authenticated user (owned + shared as 
 }
 ```
 
-> **Scope:** The backend **only returns recipes where the user is `owner`, `editor`, or `viewer`**. The frontend does not need to filter by access itself. The `cursor` in the response represents the next page number as a string, or `null` if there are no more pages. `total` is the number of matches across all pages with the same filters (independent of `page`/`limit`; `limit=1` is a cheap way to count). `GET /recipes` returns it too.
+> **Scope:** The backend **only returns recipes where the user is `owner`, `editor`, or `viewer`**, directly or through a group the recipe is shared with. The frontend does not need to filter by access itself. The `cursor` in the response represents the next page number as a string, or `null` if there are no more pages. `total` is the number of matches across all pages with the same filters (independent of `page`/`limit`; `limit=1` is a cheap way to count). `GET /recipes` returns it too.
 
-> **`myAccessSince`:** when the *requesting* user gained access to the recipe. For the `owner` it equals `createdAt`; for an `editor`/`viewer` it is the join-table `added_at` timestamp (editor wins if a user appears in both lists). Use it for "recently shared with you" ordering; `sort.field = "accessSince"` orders by the same value.
+> **`myRole`:** the *requesting* user's effective role, `"owner"`, `"editor"` or `"viewer"`: the highest over ownership, the direct lists and every group the recipe is shared with that the user currently belongs to (as owner or member of the group). The frontend uses it instead of deriving the role itself.
+
+> **`myAccessSince`:** when the *requesting* user gained access to the recipe, the **earliest** over all their access paths: for the `owner` it equals `createdAt`; for a direct editor/viewer it is the share's `added_at`; through a group it is the later of the group share's `added_at` and the user joining the group (the group owner counts from the share). Use it for "recently shared with you" ordering; `sort.field = "accessSince"` orders by the same value.
 
 **Errors:**
 - `400 Bad Request` — malformed query string (`page` / `limit` not integers), or a request body that is not valid JSON syntax. Both are rejected by the axum extractors before the handler runs.
@@ -550,6 +564,8 @@ Get a single recipe with **full data** including sections, ingredients, steps, n
   "owner": 1,
   "editors": [2],
   "viewers": [3],
+  "editorGroups": [4],
+  "viewerGroups": [],
   "name": "Spaghetti Bolognese",
   "tags": ["Hauptgericht", "Italienisch"],
   "source": "https://example.com/bolognese",
@@ -596,7 +612,8 @@ Get a single recipe with **full data** including sections, ingredients, steps, n
   "nutrition": { "kcal": 650, "fat": 22, "carbs": 80, "protein": 30, "salt": 2.1 },
   "createdAt": "2026-01-10T12:00:00+00:00",
   "updatedAt": "2026-03-15T09:30:00+00:00",
-  "myAccessSince": "2026-01-10T12:00:00+00:00"
+  "myAccessSince": "2026-01-10T12:00:00+00:00",
+  "myRole": "owner"
 }
 ```
 
@@ -605,9 +622,9 @@ Get a single recipe with **full data** including sections, ingredients, steps, n
 
 **Errors:**
 - `404 Not Found` — recipe does not exist.
-- `403 Forbidden` — user is not owner/editor/viewer.
+- `403 Forbidden` — user has no role on the recipe (directly or through a group).
 
-> `myAccessSince` follows the same semantics as in the previews: owner → `createdAt`, editor/viewer → the join-table `added_at`.
+> `myAccessSince` and `myRole` follow the same semantics as in the previews. `editorGroups`/`viewerGroups` (detail and previews, sorted by id) are the groups the recipe is shared with; they can include groups the caller is not part of.
 
 ---
 
@@ -742,9 +759,32 @@ Create a personal copy of a recipe. The authenticated user becomes the owner of 
 
 ## Recipe Sharing
 
-Managing who can view/edit a recipe. Only the `owner` may change permissions (editors cannot share). Editors and viewers can only remove **themselves** ([`DELETE /members/me`](#delete-apiv1recipesidmembersme)). The owner can hand the recipe to one of its editors ([`PUT /owner`](#put-apiv1recipesidowner)).
+Managing who can view/edit a recipe. A recipe is shared with users directly (`editors`, `viewers`) and with groups (`editorGroups`, `viewerGroups`, one role per group). A group share gives its role to every **current** person of the group, the group owner included: someone joining the group has access at once, someone leaving or removed from it loses it, unless they still have access directly or through another group. Where several paths meet, the highest role counts (owner > editor > viewer, exposed as `myRole`). Deleting a group drops only its shares.
 
-The two list endpoints (`PUT /editors`, `PUT /viewers`) replace **one** list and return **both** lists, because the two lists exclude each other: a user put into one list is removed from the other. A user who switches roles keeps their access date (`added_at`, exposed as `myAccessSince`); a user who stays in a list keeps theirs; a newly added user gets the current time. Duplicate ids are collapsed. Sharing does **not** change the recipe's `updatedAt`.
+**Who may share (Foodly-FE #599).** Viewing cannot be protected (copies and screenshots always work), so sharing rights only decide **who maintains the recipe's share lists**; changing the recipe stays with owner and editors. The rights follow the caller's **effective** role (`myRole`, also when it comes through a group):
+
+- **Owner:** everything; only the owner deletes the recipe and transfers ownership ([`PUT /owner`](#put-apiv1recipesidowner)).
+- **Editor:** maintains the lists fully: adds and removes people and groups, changes their roles, appoints editors. The owner is in no list and cannot be affected.
+- **Viewer:** may only add **viewers**, as people or groups. With the replace semantics of the `PUT` lists: the new `viewers` must contain all current viewers (same for `viewers` in `PUT /groups`), `editors` (and `editors` in `PUT /groups`) must stay exactly as they are; putting a current editor into the viewers is a role change. Anything else is `403`, and nothing is changed. Sending the current lists back unchanged is allowed.
+
+There is no "only I may share" switch, and the recipe has no extra `canManageSharing` field: clients derive the allowed actions from `myRole` with the table below.
+
+| Endpoint | Owner | Editor | Viewer | No access |
+| --- | --- | --- | --- | --- |
+| `PUT /recipes/:id/editors` | ✓ | ✓ | only unchanged | `403` |
+| `PUT /recipes/:id/viewers` | ✓ | ✓ | only adding (superset, no editor) | `403` |
+| `PUT /recipes/:id/groups` | ✓ | ✓ | only adding viewer groups (`viewers` superset, `editors` unchanged) | `403` |
+| `DELETE /recipes/:id/members/me` | `409` | ✓ direct; `409` if only through a group | ✓ direct; `409` if only through a group | `404` |
+| `PUT /recipes/:id/owner` | ✓ | `403` | `403` | `403` |
+| `DELETE /recipes/:id` | ✓ | `403` | `403` | `403` |
+
+An unknown recipe is `404` on every endpoint.
+
+> **Superseded:** decision F3 a ("only the owner shares") no longer applies (Foodly-FE #599).
+
+Direct editors and viewers can remove **themselves** ([`DELETE /members/me`](#delete-apiv1recipesidmembersme)). The owner can hand the recipe to one of its editors ([`PUT /owner`](#put-apiv1recipesidowner)).
+
+The two user list endpoints (`PUT /editors`, `PUT /viewers`) replace **one** list and return **all** share lists, because the two lists exclude each other: a user put into one list is removed from the other. A user who switches roles keeps their access date (`added_at`, exposed as `myAccessSince`); a user who stays in a list keeps theirs; a newly added user gets the current time. Duplicate ids are collapsed. Sharing does **not** change the recipe's `updatedAt`.
 
 ### `PUT /api/v1/recipes/:id/editors`
 
@@ -757,16 +797,18 @@ Set the editor list for a recipe (replaces the current list).
 }
 ```
 
-**Response `200 OK`:** *(both lists after the change, each sorted by user id)*
+**Response `200 OK`:** *(all share lists after the change, each sorted by id)*
 ```json
 {
   "editors": [2, 5],
-  "viewers": [3]
+  "viewers": [3],
+  "editorGroups": [4],
+  "viewerGroups": []
 }
 ```
 
 **Errors:**
-- `403 Forbidden` — user is not the owner (also for editors and viewers of the recipe).
+- `403 Forbidden` — no access to the recipe, or a viewer changes more than adding viewers (see [Who may share](#recipe-sharing)).
 - `404 Not Found` — recipe does not exist.
 - `422 Unprocessable` — `userIds` contains the owner, an unknown user id, or more than **100** distinct ids.
 
@@ -787,27 +829,58 @@ Set the viewer list for a recipe (replaces the current list). Same rules, respon
 ```json
 {
   "editors": [2],
-  "viewers": [3, 7]
+  "viewers": [3, 7],
+  "editorGroups": [4],
+  "viewerGroups": []
 }
 ```
 
 ---
 
+### `PUT /api/v1/recipes/:id/groups`
+
+Replace the group shares of a recipe (Foodly-FE #598). Both lists are required; a group appears in at most one of them. A group moved between the lists keeps its `added_at`; duplicate ids are collapsed. Same permissions as `PUT /editors`: owner and editors freely, a viewer only adds viewer groups. Allowed are groups the caller can see (owner or member of the group, as `GET /groups/:id`). A group already shared with the recipe is also accepted in its **current** role even if the caller cannot see it (e.g. after leaving it), so a list read back from the recipe can always be sent again; changing its role or adding it back after removal needs visibility. Does not change the recipe's `updatedAt`.
+
+**Request:**
+```json
+{
+  "editors": [4],
+  "viewers": [9]
+}
+```
+
+**Response `200 OK`:** all share lists, as for `PUT /editors`.
+```json
+{
+  "editors": [2],
+  "viewers": [3],
+  "editorGroups": [4],
+  "viewerGroups": [9]
+}
+```
+
+**Errors:**
+- `403 Forbidden` — no access to the recipe, or a viewer removes a group or changes a group's role.
+- `404 Not Found` — recipe does not exist.
+- `422 Unprocessable` — a field is missing, a group is in both lists, a list has more than **100** distinct ids, or a group does not exist or is not visible to the caller (and not already shared with the recipe in that role).
+
+---
+
 ### `DELETE /api/v1/recipes/:id/members/me`
 
-An editor or viewer removes themselves from the recipe's share (they were not asked when it was shared). Afterwards the recipe no longer shows up for them in `GET /recipes`, `POST /recipes/search` or `GET /recipes/:id` (`403`), exactly as if the owner had removed them. Their personal note, rating and comments on the recipe stay stored, as when the owner removes them: ratings and comments remain visible to the others, the note becomes visible to them again if the recipe is shared with them again. Does not change the recipe's `updatedAt`.
+A direct editor or viewer removes themselves from the recipe's share (they were not asked when it was shared). Access through a group is left by leaving the group ([`DELETE /groups/:id/members/me`](#delete-apiv1groupsidmembersme)); a user who still has access through a group after this call keeps it. Afterwards the recipe no longer shows up for them in `GET /recipes`, `POST /recipes/search` or `GET /recipes/:id` (`403`), exactly as if the owner had removed them. Their personal note, rating and comments on the recipe stay stored, as when the owner removes them: ratings and comments remain visible to the others, the note becomes visible to them again if the recipe is shared with them again. Does not change the recipe's `updatedAt`.
 
 **Response `204 No Content`**
 
 **Errors:**
-- `404 Not Found` — recipe does not exist, or the user is neither editor nor viewer (also when calling it a second time). Unlike other recipe routes, a recipe that exists but is not shared with the user also answers `404`, not `403`.
-- `409 Conflict` — user is the owner (an owner can only delete the recipe).
+- `404 Not Found` — recipe does not exist, or the user has no access to it (also when calling it a second time). Unlike other recipe routes, a recipe that exists but is not shared with the user also answers `404`, not `403`.
+- `409 Conflict` — user is the owner (an owner can only delete the recipe), or the user is no direct editor/viewer and has access only through a group.
 
 ---
 
 ### `PUT /api/v1/recipes/:id/owner`
 
-The owner transfers the recipe to one of its **direct editors** (only editors from `editors`; group roles do not exist yet). In one transaction:
+The owner transfers the recipe to one of its **direct editors** (only users in `editors`; an editor only through a group cannot become owner). In one transaction:
 
 - `owner` becomes the target user, who is removed from `editors`.
 - The previous owner becomes an editor with a new access date (`added_at` = now, exposed to them as `myAccessSince`).
@@ -829,6 +902,93 @@ For the new owner `myAccessSince` follows the owner rule (equals `createdAt`), s
 - `403 Forbidden` — user is not the owner (also for editors and viewers of the recipe).
 - `404 Not Found` — recipe does not exist.
 - `422 Unprocessable` — `userId` is the owner themselves, or not a direct editor of the recipe (a viewer, a user without access, or an unknown id).
+
+---
+
+## Public Recipe Links
+
+A recipe can get **public links** (Foodly-FE #515): anyone with the link reads the recipe without an account, read-only, always in its **current** state (no snapshot). The token (32 random bytes, base64url without padding, 43 characters) is stored in clear so an active link can be copied again; it only reads this one recipe and is secured by expiry and revocation.
+
+Owner and editors (effective role `myRole`, also through a group) list, create and revoke links; viewers and users without access get `403`, an unknown recipe `404`. Links belong to the **recipe**, not to the person who created them: a link stays valid when its creator loses access, until someone revokes it or it expires. Everyone allowed sees every active link with its creator and may revoke any of them. Deleting the recipe deletes its links.
+
+`PublicLink`:
+```json
+{
+  "id": 7,
+  "token": "q5Yv0cVbJ7m6mZ3xg9K0Q3n7bQ1tR8uW2yA4cE6gI8k",
+  "createdAt": "2026-12-16T10:00:00+00:00",
+  "createdBy": 2,
+  "expiresAt": "2026-12-23T10:00:00+00:00"
+}
+```
+`expiresAt` is `null` for a link that never expires; `createdBy` is `null` once the creator's account no longer exists.
+
+### `GET /api/v1/recipes/:id/public-links`
+
+The recipe's **active** links (not revoked, not expired), newest first.
+
+**Response `200 OK`:** `{ "data": PublicLink[], "cursor": null }`
+
+**Errors:** `403` (viewer or no access), `404` (recipe does not exist).
+
+### `POST /api/v1/recipes/:id/public-links`
+
+Creates a link. A recipe has at most **20** active links.
+
+**Request:** `{ "expiresAt": "2026-12-23T10:00:00Z" }`. `expiresAt` absent or `null` means the link never expires; otherwise it must be an RFC 3339 timestamp in the future.
+
+**Response `201 Created`:** the new `PublicLink`.
+
+**Errors:**
+- `400 Bad Request` — `expiresAt` is not an RFC 3339 timestamp string, or not in the future.
+- `403 Forbidden` — viewer or no access.
+- `404 Not Found` — recipe does not exist.
+- `409 Conflict` — the recipe already has 20 active links (revoked and expired ones do not count).
+
+### `DELETE /api/v1/recipes/:id/public-links/:linkId`
+
+Revokes a link (sets its `revoked_at`); from then on it answers `410`. Revoking a revoked or expired link again is `204` as well.
+
+**Response `204 No Content`.**
+
+**Errors:** `403` (viewer or no access), `404` (recipe does not exist, or no link with this id on this recipe).
+
+### `GET /api/v1/public/recipes/:token`
+
+**No authentication.** The recipe behind the link as `PublicRecipe`: the recipe content only.
+
+```json
+{
+  "name": "Ofengemüse",
+  "author": { "displayName": "Anna" },
+  "tags": ["vegan"],
+  "source": "https://example.com/ofengemuese",
+  "time": null,
+  "workMinutes": 15,
+  "overallMinutes": 45,
+  "sizeNumber": 2,
+  "sizeText": "Portionen",
+  "notes": ["Schmeckt auch kalt"],
+  "mainImage": { "id": 3, "hash": "ab12…", "name": null },
+  "images": [],
+  "sections": [ { "id": 1, "name": "Gemüse", "ingredients": [ … ], "steps": ["Schneiden", "Backen"] } ],
+  "nutrition": null,
+  "updatedAt": "2026-12-16T10:00:00+00:00"
+}
+```
+
+`notes` are the recipe's own notes (shown under the title, part of the content). **Not included:** the recipe id, owner and any other user id, editors, viewers, groups, ratings, comments, personal notes (`/notes/me`), `myRole`, `myAccessSince`.
+
+Every response of `/api/v1/public/*` (also errors and `429`) carries `X-Robots-Tag: noindex` and `Cache-Control: no-store`. Rate limited per client IP (same key as the auth limits, see `RATE_LIMIT_MODE`): a burst of 30 requests, then one per second (60 per minute sustained); beyond that `429`.
+
+**Errors:**
+- `404 Not Found` — unknown token (also after the recipe was deleted).
+- `410 Gone` — code `LINK_GONE`: the link was revoked or has expired.
+- `429 Too Many Requests` — rate limit.
+
+Images: the public view loads `mainImage`/`images` through [`GET /images/:hash`](#get-apiv1imageshash), which needs no authentication today. If images move behind Bearer auth or signed URLs (Foodly-FE #504), the public view needs an extra `GET /public/recipes/:token/images/:hash` (not built yet).
+
+Reachability: CORS allows `GET` from the configured `CORS_ALLOWED_ORIGINS` (the frontend that renders the public view), and Caddy proxies every path to the backend, so `/api/v1/public/*` needs no extra configuration.
 
 ---
 
@@ -1083,11 +1243,13 @@ Reorder all categories at once. Expects the full list of category IDs in the des
 
 ## Groups
 
-Groups are user-curated lists of users, used for quick bulk-assignment when sharing recipes. A group has a single `owner` (its creator); `members` never contains the owner. A group grants **no** access by itself: sharing via a group adds its people individually to the recipe's `editors`/`viewers`. The "recipes of a group" are the recipes shared with **every** person of the group (`filters.group` in [`POST /recipes/search`](#post-apiv1recipessearch)); someone added to the group later does not see older recipes automatically.
+Groups are user-curated lists of users that recipes can be shared with ([`PUT /recipes/:id/groups`](#put-apiv1recipesidgroups), Foodly-FE #598). A group has a single `owner` (its creator); `members` never contains the owner. A recipe shared with a group is shared, in the group's role, with every **current** person of the group, the owner included; someone added to the group later sees it at once. The "recipes of a group" are the recipes shared with the group (`filters.group` in [`POST /recipes/search`](#post-apiv1recipessearch)).
+
+> **Superseded:** decision F1 a (13.12.: a group grants no access by itself, sharing via a group adds its people one by one, "recipes of the group" = shared with every person of the group) no longer applies. Existing individual shares stay individual shares.
 
 Owner and members see a group; only the owner changes or deletes it (`403` for members). A member can only leave it ([`DELETE /groups/:id/members/me`](#delete-apiv1groupsidmembersme)). Anyone else gets `404`.
 
-Because a group grants no access by itself, **leaving a group changes no recipe rights**: recipes that were shared through the group stay shared with the former member as individual editor/viewer entries. To drop those as well, the user leaves each recipe via [`DELETE /recipes/:id/members/me`](#delete-apiv1recipesidmembersme). No recipe access is derived from group membership; it is only read by the group endpoints and the `filters.group` search filter. After leaving, that filter is computed without the former member.
+**Leaving a group** (or being removed from it) ends the access its recipe shares gave; access the user has directly or through another group stays.
 
 ### `GET /api/v1/groups`
 
@@ -1162,7 +1324,7 @@ Update a group. Both fields are optional; an absent field stays unchanged, `memb
 
 ### `DELETE /api/v1/groups/:id`
 
-Delete a group. Does **not** affect recipe access — users already added to recipes via this group keep their permissions.
+Delete a group. Its recipe shares are removed with it, so its people lose the access they had only through this group; direct shares and other groups' shares stay.
 
 **Response `204 No Content`**
 
@@ -1174,13 +1336,91 @@ Delete a group. Does **not** affect recipe access — users already added to rec
 
 ### `DELETE /api/v1/groups/:id/members/me`
 
-A member leaves the group (they were not asked when added). Afterwards the group is gone from their `GET /groups`, and `GET /groups/:id` and `filters.group` return `404` for them. Recipe access is unchanged (see above).
+A member leaves the group (they were not asked when added). Afterwards the group is gone from their `GET /groups`, and `GET /groups/:id` and `filters.group` return `404` for them. They lose the access the group's recipe shares gave them (see above).
 
 **Response `204 No Content`**
 
 **Errors:**
 - `404 Not Found` — group does not exist or the user is not a member (also when calling it a second time).
 - `409 Conflict` — user is the owner (an owner can only delete the group).
+
+---
+
+## Admin
+
+Admin API for the owners (Foodly-FE #602): see and fix users, groups and invite codes without database access.
+
+**Who is admin:** every user whose **current** email is in `ADMIN_EMAILS` (comma-separated, case-insensitive,
+default empty = nobody). The list is read at startup; the check runs on every request against the stored email
+(no JWT claim), so removing an address takes effect after a restart and changing a user's email moves the role at
+once. There is no endpoint to grant the role. `GET /users/me` reports it as `isAdmin`.
+
+Admin addresses are **reserved**: emails are not verified, so whoever holds a listed address is admin. Nobody can
+register with one or change their own email to one (`403 EMAIL_RESERVED`, case-insensitive); only an admin can give
+an account such an address (`PATCH /admin/users/:id`), or it is set in the database. To make an existing account an
+admin, add its current email to `ADMIN_EMAILS` and restart. For a fresh install: register first, then add the
+address.
+
+All routes are under `/api/v1/admin` and need authentication; every other user gets `403` with code `ADMIN_ONLY`.
+Lists use the usual paging (`page`, `limit`, `cursor`) and take `q`, a case-insensitive substring (`%` and `_` are
+literal). Not included: deleting users for good, managing recipes or their ownership.
+
+### Users
+
+`AdminUser`:
+```json
+{
+  "id": 2,
+  "name": "Anna",
+  "email": "anna@example.com",
+  "createdAt": "2026-12-01T10:00:00+00:00",
+  "disabledAt": null,
+  "recipeCount": 12,
+  "groupCount": 1,
+  "isAdmin": false
+}
+```
+`recipeCount` counts the recipes the user owns, `groupCount` the groups they own or belong to.
+
+- **`GET /admin/users?q=&page=&limit=`** — users by id; `q` matches name or email. Response `{ data: AdminUser[], cursor }`.
+- **`PATCH /admin/users/:id`** with `{ "name"?, "email"? }` — same validation as `PATCH /users/me` (`422`), but no
+  password, admin addresses allowed, and the user's sessions stay (use `reset-password` to end them). Email used by
+  someone else: `409`. Response: `AdminUser`.
+- **`POST /admin/users/:id/reset-password`** — sets a random 20-character password and ends all sessions of the
+  user (every refresh token revoked). Response `{ "temporaryPassword": "…" }`; it is shown only here.
+- **`POST /admin/users/:id/disable`** — sets `disabledAt` (a second call keeps the first date) and ends all sessions.
+  From then on login answers `401 ACCOUNT_DISABLED` (only after a correct password), refresh fails (`401`) and running
+  access tokens are rejected on every authenticated route (`401 ACCOUNT_DISABLED`). The user's data stays. An admin
+  cannot disable themselves (`422`). Response: `AdminUser`.
+- **`POST /admin/users/:id/enable`** — clears `disabledAt`; the user can log in again. Response: `AdminUser`.
+
+Unknown user id: `404`.
+
+### Groups
+
+`AdminGroup`: `{ "id": 4, "name": "WG", "ownerId": 2, "memberIds": [3, 5], "recipeCount": 7 }` (`memberIds` without
+the owner, `recipeCount` = recipes shared with the group).
+
+- **`GET /admin/groups?q=&page=&limit=`** — groups by name (case-insensitive) and id; `q` matches the name.
+- **`PUT /admin/groups/:id`** with `{ "name" }` — renames; same rules as `PUT /groups/:id` (1–60 characters, `422`).
+- **`PUT /admin/groups/:id/members`** with `{ "userIds" }` — replaces the members with the rules of `PUT /groups/:id`
+  (at most 50, known users, not the owner; otherwise `422`). The owner stays owner.
+- **`PUT /admin/groups/:id/owner`** with `{ "userId" }` — makes a member the owner; the previous owner becomes a
+  member whose access dates through the group's recipe shares stay as they were. Not a member (or already the
+  owner): `422`.
+- **`DELETE /admin/groups/:id`** — deletes the group; its recipe shares go with it. `204`.
+
+Each change returns the `AdminGroup`; unknown group id: `404`.
+
+### Invites
+
+`AdminInvite`: `{ "code": "K7M2QX9PLA", "note": "Familie", "createdAt": "…", "usedBy": 5, "usedAt": "…" }` (`usedBy`,
+`usedAt` are `null` while unused; `usedBy` is also `null` after that user was deleted).
+
+- **`GET /admin/invites`** — all codes, oldest first. Response `{ data: AdminInvite[] }`.
+- **`POST /admin/invites`** with `{ "count": 1–20, "note"? }` — creates codes with the same function as
+  `invite create`. `count` outside 1–20 or a note over 200 characters: `422`. Response `201 { data: AdminInvite[] }`.
+- **`DELETE /admin/invites/:code`** — deletes an **unused** code (any case). Used: `409`, unknown: `404`.
 
 ---
 
@@ -1466,6 +1706,7 @@ server → client (event):    { type: string, payload?: unknown }   // no id
 | `JWT_EXPIRY_MINUTES`    | `15`                        | Access-token lifetime in minutes. Refresh tokens rotate on use.             |
 | `REFRESH_TOKEN_EXPIRY_DAYS` | `30`                    | Refresh-token lifetime in days.                                            |
 | `REGISTRATION_MODE`     | `invite`                    | `invite` \| `open` \| `closed` — see `POST /auth/register`. Unknown value aborts startup. |
+| `ADMIN_EMAILS`          | *(empty = no admin)*        | Comma-separated admin emails, case-insensitive — see [Admin](#admin). Read at startup. |
 | `RATE_LIMIT_MODE`       | `direct`                    | `direct` \| `proxy` \| `disabled` — see below.                              |
 | `RATE_LIMIT_PER_SECOND` | `12`                        | Replenish interval in seconds per rate-limit slot (u32).                     |
 | `RATE_LIMIT_BURST_SIZE` | `5`                         | Maximum burst of requests before throttling (u32).                           |
@@ -1578,8 +1819,13 @@ CORS_ALLOWED_ORIGINS=https://app.example.com
 | `POST`   | `/api/v1/recipes/:id/copy`            | yes  | Copy recipe to own                               |
 | `PUT`    | `/api/v1/recipes/:id/editors`         | yes  | Set editor list                                  |
 | `PUT`    | `/api/v1/recipes/:id/viewers`         | yes  | Set viewer list                                  |
+| `PUT`    | `/api/v1/recipes/:id/groups`          | yes  | Set editor and viewer groups                     |
 | `DELETE` | `/api/v1/recipes/:id/members/me`      | yes  | Leave a recipe share (editor/viewer)             |
 | `PUT`    | `/api/v1/recipes/:id/owner`           | yes  | Transfer ownership to an editor                  |
+| `GET`    | `/api/v1/recipes/:id/public-links`    | yes  | List active public links (owner/editor)          |
+| `POST`   | `/api/v1/recipes/:id/public-links`    | yes  | Create public link (owner/editor)                |
+| `DELETE` | `/api/v1/recipes/:id/public-links/:lid` | yes | Revoke public link (owner/editor)               |
+| `GET`    | `/api/v1/public/recipes/:token`       | no   | Read recipe via public link (rate limited)       |
 | `PUT`    | `/api/v1/recipes/:id/ratings/me`      | yes  | Set own rating                                   |
 | `DELETE` | `/api/v1/recipes/:id/ratings/me`      | yes  | Remove own rating                                |
 | `GET`    | `/api/v1/recipes/:id/notes/me`        | yes  | Own private note                                 |
@@ -1599,6 +1845,19 @@ CORS_ALLOWED_ORIGINS=https://app.example.com
 | `PUT`    | `/api/v1/groups/:id`                  | yes  | Update group                                     |
 | `DELETE` | `/api/v1/groups/:id`                  | yes  | Delete group                                     |
 | `DELETE` | `/api/v1/groups/:id/members/me`       | yes  | Leave a group (member)                           |
+| `GET`    | `/api/v1/admin/users`                 | admin | List/search users                               |
+| `PATCH`  | `/api/v1/admin/users/:id`             | admin | Edit name/email                                 |
+| `POST`   | `/api/v1/admin/users/:id/reset-password` | admin | Temporary password, end sessions             |
+| `POST`   | `/api/v1/admin/users/:id/disable`     | admin | Disable account                                  |
+| `POST`   | `/api/v1/admin/users/:id/enable`      | admin | Enable account                                   |
+| `GET`    | `/api/v1/admin/groups`                | admin | List/search groups                               |
+| `PUT`    | `/api/v1/admin/groups/:id`            | admin | Rename group                                     |
+| `DELETE` | `/api/v1/admin/groups/:id`            | admin | Delete group                                     |
+| `PUT`    | `/api/v1/admin/groups/:id/members`    | admin | Replace members                                  |
+| `PUT`    | `/api/v1/admin/groups/:id/owner`      | admin | Make a member the owner                          |
+| `GET`    | `/api/v1/admin/invites`               | admin | List invite codes                                |
+| `POST`   | `/api/v1/admin/invites`               | admin | Create invite codes                              |
+| `DELETE` | `/api/v1/admin/invites/:code`         | admin | Delete unused invite code                        |
 | `GET`    | `/api/v1/tags`                        | yes  | List visible tags with usage counts              |
 | `GET`    | `/api/v1/tags/:id/icon`               | yes  | Get tag SVG icon                                 |
 | `GET`    | `/api/v1/ingredients`                 | yes  | List ingredient catalog                          |

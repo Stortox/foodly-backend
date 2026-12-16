@@ -1,6 +1,7 @@
 use crate::error::AppError;
 use crate::models::recipe::{
-    CreateRecipe, CreateSection, IngredientRef, Nutrition, Recipe, RecipeIngredient, Section,
+    CreateRecipe, CreateSection, ImageRef, IngredientRef, Nutrition, Recipe, RecipeIngredient,
+    RecipeRole, Section,
 };
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
@@ -10,8 +11,8 @@ use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use std::collections::HashSet;
 
 use crate::schema::{
-    image_uploaders, images, ingredients, recipe_editors, recipe_images, recipe_ingredients,
-    recipe_tags, recipe_viewers, recipes, sections, steps,
+    image_uploaders, images, ingredients, recipe_access, recipe_images, recipe_ingredients,
+    recipe_tags, recipes, sections, steps,
 };
 
 /// Rejects payloads over the field limits in [`crate::services::validation`]:
@@ -503,108 +504,94 @@ pub(super) async fn replace_recipe_sections(
     Ok(())
 }
 
+/// The recipe's tag names in their stored order.
+pub(super) async fn fetch_tags(
+    r_id: i64,
+    conn: &mut AsyncPgConnection,
+) -> Result<Vec<String>, AppError> {
+    Ok(recipe_tags::table
+        .filter(recipe_tags::recipe_id.eq(r_id))
+        .order(recipe_tags::position.asc())
+        .select(recipe_tags::tag_id)
+        .load(conn)
+        .await?)
+}
+
+/// The recipe's main image and its gallery in order.
+pub(super) async fn fetch_images(
+    r_id: i64,
+    main_image_id: Option<i64>,
+    conn: &mut AsyncPgConnection,
+) -> Result<(Option<ImageRef>, Vec<ImageRef>), AppError> {
+    let main_image = match main_image_id {
+        Some(image_id) => images::table
+            .filter(images::id.eq(image_id))
+            .select((images::id, images::hash, images::name))
+            .first::<(i64, String, Option<String>)>(conn)
+            .await
+            .optional()?
+            .map(|(id, hash, name)| ImageRef { id, hash, name }),
+        None => None,
+    };
+    let gallery = recipe_images::table
+        .inner_join(images::table)
+        .filter(recipe_images::recipe_id.eq(r_id))
+        .order(recipe_images::position.asc())
+        .select((images::id, images::hash, images::name))
+        .load::<(i64, String, Option<String>)>(conn)
+        .await?
+        .into_iter()
+        .map(|(id, hash, name)| ImageRef { id, hash, name })
+        .collect();
+    Ok((main_image, gallery))
+}
+
+/// The recipe's owner and the user's effective role on it (view
+/// `recipe_access`: owner, direct and group shares, highest role wins), `None`
+/// without access. 404 when the recipe does not exist. Every access check
+/// goes through here, so no route derives roles on its own.
+pub(super) async fn effective_role(
+    r_id: i64,
+    u_id: i64,
+    conn: &mut AsyncPgConnection,
+) -> Result<(i64, Option<RecipeRole>), AppError> {
+    let (owner_id, role): (i64, Option<String>) = recipes::table
+        .left_join(
+            recipe_access::table.on(recipe_access::recipe_id
+                .eq(recipes::id)
+                .and(recipe_access::user_id.eq(u_id))),
+        )
+        .filter(recipes::id.eq(r_id))
+        .select((recipes::owner_id, recipe_access::role.nullable()))
+        .first(conn)
+        .await
+        .optional()?
+        .ok_or_else(|| AppError::NotFound("Recipe not found".into()))?;
+    Ok((owner_id, role.as_deref().and_then(RecipeRole::from_db)))
+}
+
 /// Read access as for `GET /recipes/{id}`: 404 when the recipe does not exist,
-/// 403 unless the user is owner, editor or viewer. Returns the owner id.
+/// 403 without any role. Returns the owner id.
 pub(super) async fn check_can_read(
     r_id: i64,
     u_id: i64,
     conn: &mut AsyncPgConnection,
 ) -> Result<i64, AppError> {
-    let owner_id: i64 = recipes::table
-        .filter(recipes::id.eq(r_id))
-        .select(recipes::owner_id)
-        .first(conn)
-        .await
-        .optional()?
-        .ok_or_else(|| AppError::NotFound("Recipe not found".into()))?;
-
-    if owner_id == u_id {
-        return Ok(owner_id);
+    match effective_role(r_id, u_id, conn).await? {
+        (owner_id, Some(_)) => Ok(owner_id),
+        (_, None) => Err(AppError::Forbidden),
     }
-
-    let is_shared: bool = diesel::select(
-        diesel::dsl::exists(
-            recipe_editors::table
-                .filter(recipe_editors::recipe_id.eq(r_id))
-                .filter(recipe_editors::user_id.eq(u_id)),
-        )
-        .or(diesel::dsl::exists(
-            recipe_viewers::table
-                .filter(recipe_viewers::recipe_id.eq(r_id))
-                .filter(recipe_viewers::user_id.eq(u_id)),
-        )),
-    )
-    .first(conn)
-    .await?;
-
-    if !is_shared {
-        return Err(AppError::Forbidden);
-    }
-    Ok(owner_id)
 }
 
+/// 404 for an unknown recipe, 403 unless the user is owner or editor.
 pub(super) async fn check_can_edit(
     r_id: i64,
     u_id: i64,
     conn: &mut AsyncPgConnection,
 ) -> Result<(), AppError> {
-    let owner_id: i64 = recipes::table
-        .filter(recipes::id.eq(r_id))
-        .select(recipes::owner_id)
-        .first(conn)
-        .await
-        .optional()?
-        .ok_or_else(|| AppError::NotFound("Recipe not found".into()))?;
-
-    let is_editor: bool = diesel::select(diesel::dsl::exists(
-        recipe_editors::table
-            .filter(recipe_editors::recipe_id.eq(r_id))
-            .filter(recipe_editors::user_id.eq(u_id)),
-    ))
-    .first(conn)
-    .await?;
-
-    if owner_id != u_id && !is_editor {
-        return Err(AppError::Forbidden);
-    }
-    Ok(())
-}
-
-/// 404 for an unknown recipe, 403 unless the user is owner, editor or viewer.
-pub(super) async fn check_can_view(
-    r_id: i64,
-    u_id: i64,
-    conn: &mut AsyncPgConnection,
-) -> Result<(), AppError> {
-    let owner_id: i64 = recipes::table
-        .filter(recipes::id.eq(r_id))
-        .select(recipes::owner_id)
-        .first(conn)
-        .await
-        .optional()?
-        .ok_or_else(|| AppError::NotFound("Recipe not found".into()))?;
-
-    if owner_id == u_id {
-        return Ok(());
-    }
-    let is_shared: bool = diesel::select(
-        diesel::dsl::exists(
-            recipe_editors::table
-                .filter(recipe_editors::recipe_id.eq(r_id))
-                .filter(recipe_editors::user_id.eq(u_id)),
-        )
-        .or(diesel::dsl::exists(
-            recipe_viewers::table
-                .filter(recipe_viewers::recipe_id.eq(r_id))
-                .filter(recipe_viewers::user_id.eq(u_id)),
-        )),
-    )
-    .first(conn)
-    .await?;
-    if is_shared {
-        Ok(())
-    } else {
-        Err(AppError::Forbidden)
+    match effective_role(r_id, u_id, conn).await?.1 {
+        Some(RecipeRole::Owner | RecipeRole::Editor) => Ok(()),
+        _ => Err(AppError::Forbidden),
     }
 }
 

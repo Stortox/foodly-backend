@@ -53,6 +53,10 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/016_rating_quarters.sql"),
     include_str!("migrations/017_image_orphan_grace.sql"),
     include_str!("migrations/018_free_tags.sql"),
+    include_str!("migrations/019_recipe_groups.sql"),
+    include_str!("migrations/020_recipe_public_links.sql"),
+    include_str!("migrations/021_user_disabled.sql"),
+    include_str!("migrations/022_ingredient_aliases.sql"),
 ];
 
 /// Initializes the diesel-async connection pool and applies pending migrations.

@@ -37,7 +37,8 @@ CREATE TABLE users (
     email           CITEXT      NOT NULL UNIQUE,
     password_hash   TEXT        NOT NULL,
     profile_picture TEXT,                          -- content hash; NULL = no picture
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    disabled_at     TIMESTAMPTZ                    -- 021: set while an admin disabled the account
 );
 
 CREATE INDEX idx_users_name_trgm ON users USING gin (name gin_trgm_ops);
@@ -115,7 +116,7 @@ CREATE UNIQUE INDEX ingredients_name_lower_key ON ingredients (lower(name));
 ```
 
 > Global catalog, curated server-side through migrations (002 created it, 014 extended it, 015 loads the
-> starter list from `resources/data/ingredients.json`, see `05_Ingredient_Catalog_Data.md`). Users cannot add entries.
+> starter list from `resources/data/ingredients.json`, 022 adds aliases to existing databases, see `05_Ingredient_Catalog_Data.md`). Users cannot add entries.
 > NULL always means "unknown", never 0. `ingredients_values_check` rejects blank names, `weight_plural` without a
 > plural, non-positive density/piece weight and negative nutrition values.
 
@@ -472,6 +473,7 @@ CREATE INDEX idx_groups_owner ON groups(owner_id);
 CREATE TABLE group_members (
     group_id BIGINT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
     user_id  BIGINT NOT NULL REFERENCES users(id)  ON DELETE CASCADE,
+    added_at TIMESTAMPTZ NOT NULL DEFAULT now(),  -- migration 019
 
     PRIMARY KEY (group_id, user_id)
 );
@@ -480,7 +482,60 @@ CREATE INDEX idx_group_members_user ON group_members(user_id);
 ```
 
 > The index on `user_id` supports `GET /api/v1/groups` (list groups where user
-> is owner **or** member).
+> is owner **or** member). `added_at` dates a member's access through the
+> group's recipe shares; `PUT /groups/:id` keeps it for members who stay.
+
+---
+
+### `recipe_groups`
+
+Recipes shared with groups (Foodly-FE #598, migration 019): one role per group.
+
+```sql
+CREATE TABLE recipe_groups (
+    recipe_id BIGINT      NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+    group_id  BIGINT      NOT NULL REFERENCES groups(id)  ON DELETE CASCADE,
+    role      TEXT        NOT NULL CHECK (role IN ('editor', 'viewer')),
+    added_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+    PRIMARY KEY (recipe_id, group_id)
+);
+
+CREATE INDEX idx_recipe_groups_group ON recipe_groups(group_id);
+```
+
+---
+
+### `recipe_public_links`
+
+Public read-only links to a recipe (Foodly-FE #515, migration 020). The token is stored in clear so active links can
+be copied again. A link is active while `revoked_at` is null and `expires_at` is null or in the future.
+`created_by` becomes null when that user is deleted; the link stays.
+
+```sql
+CREATE TABLE recipe_public_links (
+    id         BIGSERIAL   PRIMARY KEY,
+    recipe_id  BIGINT      NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+    token      TEXT        NOT NULL UNIQUE,
+    created_by BIGINT      REFERENCES users(id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at TIMESTAMPTZ,
+    revoked_at TIMESTAMPTZ
+);
+
+CREATE INDEX idx_recipe_public_links_recipe ON recipe_public_links(recipe_id);
+```
+
+---
+
+### View `recipe_access`
+
+The single source of a user's effective role on a recipe: one row per `(recipe_id, user_id)` with
+`role` (`owner` > `editor` > `viewer`, highest path wins) and `since` (earliest access over all paths). Paths are
+the owner (`recipes.created_at`), `recipe_editors`/`recipe_viewers` (`added_at`) and, for every `recipe_groups` row,
+the group owner (share `added_at`) and each member (later of share and membership `added_at`). Every access check,
+`GET /recipes`, `POST /recipes/search` (visibility, `accessRights`, `accessSince`), the tag counts and the category
+assignment check read this view.
 
 ---
 
@@ -610,6 +665,13 @@ erDiagram
         bigint owner_id FK
     }
 
+    recipe_groups {
+        bigint recipe_id PK_FK
+        bigint group_id PK_FK
+        text role
+        timestamptz added_at
+    }
+
     users ||--o{ recipes : "owns"
     users ||--o{ user_categories : "has"
     users ||--o{ groups : "owns"
@@ -620,6 +682,7 @@ erDiagram
     recipes }o--o{ images : "gallery (recipe_images)"
     recipes }o--o{ users : "editors (recipe_editors)"
     recipes }o--o{ users : "viewers (recipe_viewers)"
+    recipes }o--o{ groups : "shared with (recipe_groups)"
     recipes |o--|| images : "main_image"
 
     sections ||--o{ steps : "contains"
@@ -702,7 +765,9 @@ src/db/migrations/
 ├── 014_ingredient_catalog.sql    -- ALTER ingredients (plural, category, …), ingredient_aliases, ingredient_unit_weights
 ├── 015_ingredient_starter_list.sql -- generated starter list of catalog ingredients
 ├── 016_rating_quarters.sql       -- user_ratings.rating (1–5) → rating_quarters (4–20), values × 4, once
-└── 017_image_orphan_grace.sql    -- images.uploaded_at, image_releases + release triggers, indexes for the orphan cleanup
+├── 017_image_orphan_grace.sql    -- images.uploaded_at, image_releases + release triggers, indexes for the orphan cleanup
+│   …
+└── 022_ingredient_aliases.sql    -- one-off: more catalog aliases and Frühlingszwiebel "Stange" for databases from before #612
 ```
 
 CHECK constraints that may change later (e.g. the ingredient category list in 014) are dropped and re-added on every
