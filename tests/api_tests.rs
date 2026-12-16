@@ -5512,7 +5512,7 @@ mod image_cleanup {
     async fn backdate(state: &AppState, image_id: i64, hours: i32) {
         let mut conn = state.pool.get().await.unwrap();
         conn.batch_execute(&format!(
-            "UPDATE images SET uploaded_at = now() - interval '{hours} hours' WHERE id = {image_id}"
+            "UPDATE images SET last_used_at = now() - interval '{hours} hours' WHERE id = {image_id}"
         ))
         .await
         .unwrap();
@@ -5661,6 +5661,72 @@ mod image_cleanup {
 
         assert_eq!(run(&state).await.images, 1);
         assert!(!row_exists(&state, image).await);
+    }
+
+    #[tokio::test]
+    async fn main_image_alone_stays_and_removal_restarts_the_grace_period() {
+        let state = cleanup_state("removed").await;
+        let app = app(state.clone());
+        let token = user(&app, "removed").await;
+        let image = upload_image_id(&app, &token, &test_png(b"main only")).await;
+        let (status, recipe) = send_recipe_with_images(&app, &token, None, Some(image), &[]).await;
+        assert!(status.is_success());
+        let recipe_id = recipe["id"].as_i64().unwrap();
+        backdate(&state, image, 48).await;
+        assert_eq!(run(&state).await.images, 0, "main image is referenced");
+
+        // Removed elsewhere, while another device may still save it again.
+        let (status, _) = send_recipe_with_images(&app, &token, Some(recipe_id), None, &[]).await;
+        assert!(status.is_success());
+        assert_eq!(run(&state).await.images, 0, "grace restarts on removal");
+        let (status, _) =
+            send_recipe_with_images(&app, &token, Some(recipe_id), Some(image), &[]).await;
+        assert!(status.is_success(), "re-attaching within the grace period");
+
+        let (status, _) = send_recipe_with_images(&app, &token, Some(recipe_id), None, &[]).await;
+        assert!(status.is_success());
+        backdate(&state, image, 25).await;
+        assert_eq!(run(&state).await.images, 1);
+    }
+
+    #[tokio::test]
+    async fn gallery_removal_restarts_the_grace_period() {
+        let state = cleanup_state("gallery-removed").await;
+        let app = app(state.clone());
+        let token = user(&app, "galleryremoved").await;
+        let image = upload_image_id(&app, &token, &test_png(b"gallery only")).await;
+        let (status, recipe) = send_recipe_with_images(&app, &token, None, None, &[image]).await;
+        assert!(status.is_success());
+        backdate(&state, image, 48).await;
+
+        let recipe_id = recipe["id"].as_i64().unwrap();
+        let (status, _) = send_recipe_with_images(&app, &token, Some(recipe_id), None, &[]).await;
+        assert!(status.is_success());
+
+        assert_eq!(run(&state).await.images, 0);
+        assert!(row_exists(&state, image).await);
+    }
+
+    #[tokio::test]
+    async fn image_locked_by_a_running_save_is_skipped() {
+        let state = cleanup_state("locked").await;
+        let app = app(state.clone());
+        let token = user(&app, "locked").await;
+        let image = upload_image_id(&app, &token, &test_png(b"being attached")).await;
+        backdate(&state, image, 25).await;
+
+        // What a recipe insert's foreign-key check holds until it commits.
+        let mut saving = state.pool.get().await.unwrap();
+        saving
+            .batch_execute(&format!(
+                "BEGIN; SELECT 1 FROM images WHERE id = {image} FOR KEY SHARE"
+            ))
+            .await
+            .unwrap();
+        assert_eq!(run(&state).await, CleanupReport::default());
+        saving.batch_execute("ROLLBACK").await.unwrap();
+
+        assert_eq!(run(&state).await.images, 1);
     }
 
     #[tokio::test]

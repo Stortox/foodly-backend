@@ -29,7 +29,7 @@ pub const CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 pub struct CleanupConfig {
     /// `false` with `IMAGE_CLEANUP=off`.
     pub enabled: bool,
-    /// Unreferenced images younger than this (by `images.uploaded_at`) are kept,
+    /// Unreferenced images younger than this (by `images.last_used_at`) are kept,
     /// for edits in progress and the offline queue.
     pub grace_hours: i32,
 }
@@ -67,7 +67,8 @@ pub struct CleanupReport {
     pub files: u64,
     /// Size of the deleted files.
     pub bytes: u64,
-    /// Images skipped because of an error; retried on the next run.
+    /// Images skipped because of an error (retried on the next run), and files
+    /// that could not be deleted after their row was (logged, not retried).
     pub failed: u64,
 }
 
@@ -98,8 +99,8 @@ pub fn spawn(
     }))
 }
 
-/// Deletes every image that nothing references and that was last uploaded more
-/// than `grace_hours` ago: its row in one transaction per image, then its file
+/// Deletes every image that nothing references and that was last used (uploaded
+/// or dropped by a recipe) more than `grace_hours` ago: its row in one transaction per image, then its file
 /// unless a profile picture or tag icon still uses the same bytes.
 ///
 /// # Errors
@@ -121,18 +122,25 @@ pub async fn cleanup_orphan_images(
 
     let mut report = CleanupReport::default();
     for (id, hash) in candidates {
-        match remove_orphan(&mut conn, storage_dir, id, &hash, grace_hours).await {
-            Ok(None) => {}
-            Ok(Some(file_bytes)) => {
-                report.images += 1;
-                if let Some(bytes) = file_bytes {
-                    report.files += 1;
-                    report.bytes += bytes;
-                }
-            }
+        match remove_orphan(&mut conn, id, &hash, grace_hours).await {
+            Ok(false) => continue,
+            Ok(true) => report.images += 1,
             Err(err) => {
                 report.failed += 1;
                 eprintln!("image cleanup: image {id} skipped: {err:?}");
+                continue;
+            }
+        }
+        match remove_file_if_unused(&mut conn, storage_dir, &hash).await {
+            Ok(None) => {}
+            Ok(Some(bytes)) => {
+                report.files += 1;
+                report.bytes += bytes;
+            }
+            // The row is gone, so no later run retries this file.
+            Err(err) => {
+                report.failed += 1;
+                eprintln!("image cleanup: file of image {id} ({hash}) left on disk: {err:?}");
             }
         }
     }
@@ -148,7 +156,7 @@ fn orphaned(
         .bind::<Integer, _>(grace_hours)
         .sql(")");
     Box::new(
-        images::uploaded_at
+        images::last_used_at
             .lt(cutoff)
             .and(not(exists(
                 recipe_images::table.filter(recipe_images::image_id.eq(images::id)),
@@ -162,51 +170,47 @@ fn orphaned(
     )
 }
 
-/// Deletes one candidate if it is still orphaned. `None`: kept (it was
-/// attached or re-uploaded meanwhile); `Some(file)`: row deleted, `file` is
-/// the size of the deleted file, `None` when the file stayed or was missing.
+/// Deletes the row of one candidate if it is still orphaned; `false` when it
+/// was kept (attached, re-uploaded or busy meanwhile).
 async fn remove_orphan(
     conn: &mut AsyncPgConnection,
-    storage_dir: &Path,
     id: i64,
     hash: &str,
     grace_hours: i32,
-) -> anyhow::Result<Option<Option<u64>>> {
-    let deleted = conn
-        .transaction::<_, anyhow::Error, _>(async |conn| {
-            // Same order as uploads and `DELETE /images`: hash lock, then the
-            // row lock. The row lock waits for a recipe save that references
-            // the image (its foreign-key check holds a key-share lock), so the
-            // re-check below sees that reference once the save has committed.
-            lock_image_hash(conn, hash).await?;
-            let locked = images::table
-                .find(id)
-                .select(images::id)
-                .for_update()
-                .first::<i64>(conn)
-                .await
-                .optional()?;
-            if locked.is_none() {
-                return Ok(false);
-            }
-            let still_orphaned: bool = diesel::select(exists(
-                images::table
-                    .filter(images::id.eq(id))
-                    .filter(orphaned(grace_hours)),
-            ))
-            .get_result(conn)
-            .await?;
-            if !still_orphaned {
-                return Ok(false);
-            }
-            diesel::delete(images::table.find(id)).execute(conn).await?;
-            Ok(true)
-        })
+) -> anyhow::Result<bool> {
+    conn.transaction::<_, anyhow::Error, _>(async |conn| {
+        // Same order as uploads and `DELETE /images`: hash lock, then the
+        // row lock. A row another transaction holds (e.g. a recipe save
+        // attaching it, whose foreign-key check takes a key-share lock) is
+        // skipped until the next run instead of waited for: the release
+        // triggers of 017 lock image rows without the hash lock, so
+        // waiting here could deadlock.
+        lock_image_hash(conn, hash).await?;
+        let locked = images::table
+            .find(id)
+            .select(images::id)
+            .for_update()
+            .skip_locked()
+            .first::<i64>(conn)
+            .await
+            .optional()?;
+        if locked.is_none() {
+            return Ok(false);
+        }
+        let still_orphaned: bool = diesel::select(exists(
+            images::table
+                .filter(images::id.eq(id))
+                .filter(orphaned(grace_hours)),
+        ))
+        .get_result(conn)
         .await?;
-    if !deleted {
-        return Ok(None);
-    }
-    Ok(Some(remove_file_if_unused(conn, storage_dir, hash).await?))
+        if !still_orphaned {
+            return Ok(false);
+        }
+        diesel::delete(images::table.find(id)).execute(conn).await?;
+        Ok(true)
+    })
+    .await
 }
 
 /// Deletes the file of `hash` unless an `images` row (a re-upload since the
