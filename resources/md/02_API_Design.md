@@ -506,6 +506,8 @@ Search and list recipes accessible to the authenticated user (owned + shared as 
       "owner": 1,
       "editors": [2],
       "viewers": [3],
+      "editorGroups": [4],
+      "viewerGroups": [],
       "name": "Spaghetti Bolognese",
       "tags": ["Hauptgericht", "Italienisch"],
       "source": "https://example.com/bolognese",
@@ -613,7 +615,7 @@ Get a single recipe with **full data** including sections, ingredients, steps, n
 - `404 Not Found` — recipe does not exist.
 - `403 Forbidden` — user has no role on the recipe (directly or through a group).
 
-> `myAccessSince` and `myRole` follow the same semantics as in the previews. `editorGroups`/`viewerGroups` (detail only, sorted by id) are the groups the recipe is shared with; they can include groups the caller is not part of.
+> `myAccessSince` and `myRole` follow the same semantics as in the previews. `editorGroups`/`viewerGroups` (detail and previews, sorted by id) are the groups the recipe is shared with; they can include groups the caller is not part of.
 
 ---
 
@@ -807,7 +809,7 @@ Set the viewer list for a recipe (replaces the current list). Same rules, respon
 
 ### `PUT /api/v1/recipes/:id/groups`
 
-Replace the group shares of a recipe (Foodly-FE #598). Both lists are required; a group appears in at most one of them. A group moved between the lists keeps its `added_at`; duplicate ids are collapsed. Same permission as `PUT /editors` (owner only). Allowed are groups the caller can see (owner or member of the group, as `GET /groups/:id`) and groups already shared with the recipe, so a list read back from the recipe can always be sent again. Does not change the recipe's `updatedAt`.
+Replace the group shares of a recipe (Foodly-FE #598). Both lists are required; a group appears in at most one of them. A group moved between the lists keeps its `added_at`; duplicate ids are collapsed. Same permission as `PUT /editors` (owner only). Allowed are groups the caller can see (owner or member of the group, as `GET /groups/:id`). A group already shared with the recipe is also accepted in its **current** role even if the caller cannot see it (e.g. after leaving it), so a list read back from the recipe can always be sent again; changing its role or adding it back after removal needs visibility. Does not change the recipe's `updatedAt`.
 
 **Request:**
 ```json
@@ -830,7 +832,7 @@ Replace the group shares of a recipe (Foodly-FE #598). Both lists are required; 
 **Errors:**
 - `403 Forbidden` — user is not the owner (also for editors and viewers of the recipe).
 - `404 Not Found` — recipe does not exist.
-- `422 Unprocessable` — a field is missing, a group is in both lists, a list has more than **100** distinct ids, or a group does not exist or is not visible to the caller (and not already shared with the recipe).
+- `422 Unprocessable` — a field is missing, a group is in both lists, a list has more than **100** distinct ids, or a group does not exist or is not visible to the caller (and not already shared with the recipe in that role).
 
 ---
 

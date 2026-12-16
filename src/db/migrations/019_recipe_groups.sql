@@ -20,6 +20,9 @@ ALTER TABLE group_members ADD COLUMN IF NOT EXISTS added_at TIMESTAMPTZ NOT NULL
 -- direct editor/viewer and every group share, highest role wins
 -- (owner > editor > viewer). `since` is the earliest access over all paths.
 -- Every access check, list and search reads this view.
+-- Migrations re-run on every start: a later change to this view's columns must
+-- DROP VIEW IF EXISTS and CREATE it in the new migration and change this one to
+-- `DROP VIEW IF EXISTS recipe_access;`, or re-running 019 fails on start.
 CREATE OR REPLACE VIEW recipe_access AS
 SELECT p.recipe_id,
        p.user_id,

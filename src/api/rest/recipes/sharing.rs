@@ -124,9 +124,10 @@ pub async fn leave_recipe(
 
 /// Replaces the group shares of a recipe. Same permission as the user share
 /// lists (owner only, decision F3 a, until Foodly-FE #599). Allowed are groups
-/// the caller can see (owner or member) and groups already shared with the
-/// recipe, so a list read back from the recipe can always be sent again. A
-/// group moved between the lists keeps its `added_at`.
+/// the caller can see (owner or member); a group already shared with the
+/// recipe is also accepted in its current role, so a list read back from the
+/// recipe can always be sent again. A group moved between the lists keeps its
+/// `added_at`.
 pub async fn set_groups(
     State(state): State<AppState>,
     Extension(u_id): Extension<i64>,
@@ -153,18 +154,32 @@ pub async fn set_groups(
                 .chain(viewers.iter().map(|_| "viewer"))
                 .collect();
 
-            // KEY SHARE keeps the groups from being deleted before the insert.
+            // A group the caller cannot see (e.g. after leaving it) may only
+            // stay as it is, so a list read back from the recipe can be sent
+            // again. KEY SHARE keeps the groups from being deleted before the
+            // insert.
             #[derive(QueryableByName)]
             struct Allowed {
                 #[diesel(sql_type = BigInt)]
                 n: i64,
             }
             let allowed = diesel::sql_query(
-                "SELECT count(*) AS n FROM (                      SELECT g.id FROM groups g                      WHERE g.id = ANY($1) AND (                          g.owner_id = $2                          OR EXISTS (SELECT 1 FROM group_members m WHERE m.group_id = g.id AND m.user_id = $2)                          OR EXISTS (SELECT 1 FROM recipe_groups rg WHERE rg.group_id = g.id AND rg.recipe_id = $3))                      FOR KEY SHARE OF g                  ) AS visible",
+                "SELECT count(*) AS n FROM ( \
+                     SELECT g.id FROM groups g \
+                     JOIN unnest($1::bigint[], $4::text[]) AS req(id, role) ON req.id = g.id \
+                     WHERE g.owner_id = $2 \
+                        OR EXISTS (SELECT 1 FROM group_members m \
+                                   WHERE m.group_id = g.id AND m.user_id = $2) \
+                        OR EXISTS (SELECT 1 FROM recipe_groups rg \
+                                   WHERE rg.group_id = g.id AND rg.recipe_id = $3 \
+                                     AND rg.role = req.role) \
+                     FOR KEY SHARE OF g \
+                 ) AS allowed",
             )
             .bind::<Array<BigInt>, _>(&ids)
             .bind::<BigInt, _>(u_id)
             .bind::<BigInt, _>(r_id)
+            .bind::<Array<Text>, _>(&roles)
             .get_result::<Allowed>(conn)
             .await?;
             if allowed.n != ids.len() as i64 {
@@ -181,7 +196,9 @@ pub async fn set_groups(
             .execute(conn)
             .await?;
             diesel::sql_query(
-                "INSERT INTO recipe_groups (recipe_id, group_id, role)                  SELECT $1, g.id, g.role FROM unnest($2::bigint[], $3::text[]) AS g(id, role)                  ON CONFLICT (recipe_id, group_id) DO UPDATE SET role = EXCLUDED.role",
+                "INSERT INTO recipe_groups (recipe_id, group_id, role) \
+                 SELECT $1, g.id, g.role FROM unnest($2::bigint[], $3::text[]) AS g(id, role) \
+                 ON CONFLICT (recipe_id, group_id) DO UPDATE SET role = EXCLUDED.role",
             )
             .bind::<BigInt, _>(r_id)
             .bind::<Array<BigInt>, _>(&ids)

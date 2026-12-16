@@ -889,6 +889,21 @@ async fn fetch_recipes(
             .await?
     };
 
+    let group_shares: Vec<(i64, i64, String)> = if ids.is_empty() {
+        vec![]
+    } else {
+        recipe_groups::table
+            .filter(recipe_groups::recipe_id.eq_any(&ids))
+            .order(recipe_groups::group_id.asc())
+            .select((
+                recipe_groups::recipe_id,
+                recipe_groups::group_id,
+                recipe_groups::role,
+            ))
+            .load(&mut conn)
+            .await?
+    };
+
     // The current user's effective role and access date, keyed by recipe.
     let my_access: HashMap<i64, (String, DateTime<Utc>)> = if ids.is_empty() {
         HashMap::new()
@@ -978,6 +993,13 @@ async fn fetch_recipes(
             .filter(|(rid, _)| *rid == id)
             .map(|(_, uid)| *uid)
             .collect();
+        let (editor_groups, viewer_groups) = split_group_roles(
+            group_shares
+                .iter()
+                .filter(|(rid, _, _)| *rid == id)
+                .map(|(_, gid, role)| (*gid, role.clone()))
+                .collect(),
+        );
         let rec_tags: Vec<String> = tags
             .iter()
             .filter(|(rid, _)| *rid == id)
@@ -994,6 +1016,8 @@ async fn fetch_recipes(
             owner: owner_id,
             editors: rec_editors,
             viewers: rec_viewers,
+            editor_groups,
+            viewer_groups,
             name,
             tags: rec_tags,
             source,

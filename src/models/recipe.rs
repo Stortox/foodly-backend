@@ -161,10 +161,10 @@ pub struct Recipe {
     pub editors: Vec<i64>,
     #[serde(default)]
     pub viewers: Vec<i64>,
-    /// Groups the recipe is shared with as editor (detail only).
+    /// Groups the recipe is shared with as editor.
     #[serde(default)]
     pub editor_groups: Vec<i64>,
-    /// Groups the recipe is shared with as viewer (detail only).
+    /// Groups the recipe is shared with as viewer.
     #[serde(default)]
     pub viewer_groups: Vec<i64>,
     pub name: String,
@@ -210,6 +210,8 @@ pub struct RecipePreview {
     pub owner: i64,
     pub editors: Vec<i64>,
     pub viewers: Vec<i64>,
+    pub editor_groups: Vec<i64>,
+    pub viewer_groups: Vec<i64>,
     pub name: String,
     pub tags: Vec<String>,
     pub source: Option<String>,
@@ -233,6 +235,8 @@ impl From<Recipe> for RecipePreview {
             owner: recipe.owner,
             editors: recipe.editors,
             viewers: recipe.viewers,
+            editor_groups: recipe.editor_groups,
+            viewer_groups: recipe.viewer_groups,
             name: recipe.name,
             tags: recipe.tags,
             source: recipe.source,

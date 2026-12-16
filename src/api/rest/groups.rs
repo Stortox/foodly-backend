@@ -1,6 +1,8 @@
 //! Groups: a list of people a recipe can be shared with (Foodly-FE #598).
 //! Owner and members see it; only the owner changes or deletes it, a member
-//! can only leave. Others get 404, so group ids don't leak.
+//! can only leave. Others get 404 here, so these routes don't confirm group
+//! ids; a recipe's `editorGroups`/`viewerGroups` show its shares' ids to
+//! everyone with access to the recipe.
 use std::collections::{HashMap, HashSet};
 
 use axum::{

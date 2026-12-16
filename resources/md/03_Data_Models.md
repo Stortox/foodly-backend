@@ -44,8 +44,8 @@
 | `owner`          | `UserId`          | Single owner. Drives "my recipes" in the frontend.                              |
 | `editors`        | `UserId[]`        | Users who can edit. Any viewer/editor/owner can create a personal copy.         |
 | `viewers`        | `UserId[]`        | Users who can view.                                                             |
-| `editorGroups`   | `GroupId[]`       | Detail only: groups whose current people can edit (Foodly-FE #598).             |
-| `viewerGroups`   | `GroupId[]`       | Detail only: groups whose current people can view.                              |
+| `editorGroups`   | `GroupId[]`       | Groups whose current people can edit (Foodly-FE #598).                          |
+| `viewerGroups`   | `GroupId[]`       | Groups whose current people can view.                                           |
 | `myRole`         | `'owner' \| 'editor' \| 'viewer'` | The requesting user's effective role (highest over all access paths). |
 | `name`           | `string`          | Recipe title. May contain `{tagId}` tokens for inline tag rendering.            |
 | `tags`           | `TagId[]`         | Array of tag IDs (= tag names).                                                 |
@@ -288,15 +288,14 @@ switches roles keeps their `added_at` (`myAccessSince`). The same holds for a gr
 
 ## Collaboration States (derived, not stored)
 
-The frontend derives a recipe's collaboration state from its permission arrays:
+The frontend derives a recipe's collaboration state from its permission arrays, counting group shares like direct ones
+(`editorGroups` as editors, `viewerGroups` as viewers), as the `shareStates` search filter does:
 
-| State           | Condition                                      |
-|-----------------|------------------------------------------------|
-| `private`       | `editors.length === 0 && viewers.length === 0` |
-| `shared`        | `editors.length === 0 && viewers.length > 0`   |
-| `collaborative` | `editors.length > 0`                           |
-
-> The `shareStates` search filter also counts group shares (`editorGroups` as editors, `viewerGroups` as viewers).
+| State           | Condition                                                  |
+|-----------------|------------------------------------------------------------|
+| `private`       | no `editors`, `viewers`, `editorGroups` or `viewerGroups`  |
+| `shared`        | no `editors`/`editorGroups`, some `viewers`/`viewerGroups` |
+| `collaborative` | some `editors` or `editorGroups`                           |
 
 This drives UI behavior (e.g. rating display: own rating vs. pooled average).
 
