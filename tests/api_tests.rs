@@ -4382,6 +4382,13 @@ mod sharing_groups {
         share(&app, &owner, recipe, "viewers", &[member_id, other_id]).await;
         let (_, data) = search(&app, &other, serde_json::json!({ "group": g })).await;
         assert_eq!(data.len(), 1);
+        // A recipe the leaving member lacks is no group recipe yet.
+        let without_member = create_test_recipe(&app, &owner, "Linsen").await["id"]
+            .as_i64()
+            .unwrap();
+        share(&app, &owner, without_member, "editors", &[other_id]).await;
+        let (_, data) = search(&app, &other, serde_json::json!({ "group": g })).await;
+        assert_eq!(data.len(), 1);
 
         let (status, _) = send(&app, &owner, "DELETE", &leave, None).await;
         assert_eq!(status, StatusCode::CONFLICT);
@@ -4420,8 +4427,13 @@ mod sharing_groups {
         let r = get_recipe_json(&app, &member, recipe).await;
         assert_eq!(r["id"].as_i64(), Some(recipe));
         assert_eq!(ids(&r["viewers"]), vec![member_id, other_id]);
+        // The group filter now ignores the former member.
         let (_, data) = search(&app, &other, serde_json::json!({ "group": g })).await;
-        assert_eq!(data.len(), 1);
+        assert_eq!(data.len(), 2);
+        assert_eq!(
+            ids(&get_recipe_json(&app, &other, without_member).await["editors"]),
+            vec![other_id]
+        );
     }
 
     #[tokio::test]
@@ -4438,6 +4450,7 @@ mod sharing_groups {
         share(&app, &owner, recipe, "editors", &[editor_id]).await;
         share(&app, &owner, recipe, "viewers", &[viewer_id]).await;
         let leave = format!("/api/v1/recipes/{recipe}/members/me");
+        let updated_before = get_recipe_json(&app, &owner, recipe).await["updatedAt"].clone();
         let found = |data: &[Value]| data.iter().any(|r| r["id"].as_i64() == Some(recipe));
 
         // The viewer leaves traces that must survive leaving.
@@ -4510,6 +4523,7 @@ mod sharing_groups {
         let r = get_recipe_json(&app, &owner, recipe).await;
         assert!(ids(&r["editors"]).is_empty());
         assert!(ids(&r["viewers"]).is_empty());
+        assert_eq!(r["updatedAt"], updated_before);
 
         // Rating and comment stay; the note comes back when shared again.
         assert_eq!(

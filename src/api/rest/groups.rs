@@ -309,22 +309,36 @@ async fn leave_group(
     Path(g_id): Path<i64>,
 ) -> Result<StatusCode, AppError> {
     let mut conn = state.pool.get().await?;
-    let (_, owner) = visible_group(&mut conn, g_id, u_id).await?;
-    if owner == u_id {
-        return Err(AppError::Conflict(
-            "The owner cannot leave the group, only delete it".into(),
-        ));
-    }
-    let removed = diesel::delete(
-        group_members::table
-            .filter(group_members::group_id.eq(g_id))
-            .filter(group_members::user_id.eq(u_id)),
-    )
-    .execute(&mut conn)
+    conn.transaction::<_, AppError, _>(async move |conn| {
+        let (_, owner) = visible_group(conn, g_id, u_id).await?;
+        if owner == u_id {
+            return Err(AppError::Conflict(
+                "The owner cannot leave the group, only delete it".into(),
+            ));
+        }
+        // Wait for a running owner update: `replace_members` deletes and
+        // re-inserts every member row, and a DELETE started before its commit
+        // would miss the re-inserted row and report 404 to a member.
+        groups::table
+            .filter(groups::id.eq(g_id))
+            .select(groups::id)
+            .for_no_key_update()
+            .first::<i64>(conn)
+            .await
+            .optional()?;
+        let removed = diesel::delete(
+            group_members::table
+                .filter(group_members::group_id.eq(g_id))
+                .filter(group_members::user_id.eq(u_id)),
+        )
+        .execute(conn)
+        .await?;
+        // The owner removed us or deleted the group in the meantime.
+        if removed == 0 {
+            return Err(AppError::NotFound("Group not found".into()));
+        }
+        Ok(())
+    })
     .await?;
-    // Lost a race with the owner removing us or deleting the group.
-    if removed == 0 {
-        return Err(AppError::NotFound("Group not found".into()));
-    }
     Ok(StatusCode::NO_CONTENT)
 }

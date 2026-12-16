@@ -57,7 +57,8 @@ pub async fn set_viewers(
 
 /// Removes the caller from the editors and viewers of a recipe. Their notes,
 /// ratings and comments stay, as when the owner removes them. Without access
-/// the caller gets 404 (not 403), so they learn nothing about the recipe.
+/// the caller gets 404 (other recipe routes answer 403), so a repeated leave
+/// looks the same as never having been shared.
 pub async fn leave_recipe(
     State(state): State<AppState>,
     Extension(u_id): Extension<i64>,

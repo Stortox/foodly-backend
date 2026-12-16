@@ -749,7 +749,7 @@ An editor or viewer removes themselves from the recipe's share (they were not as
 **Response `204 No Content`**
 
 **Errors:**
-- `404 Not Found` — recipe does not exist, or the user is neither editor nor viewer (also when calling it a second time).
+- `404 Not Found` — recipe does not exist, or the user is neither editor nor viewer (also when calling it a second time). Unlike other recipe routes, a recipe that exists but is not shared with the user also answers `404`, not `403`.
 - `409 Conflict` — user is the owner (an owner can only delete the recipe).
 
 ---
@@ -1009,7 +1009,7 @@ Groups are user-curated lists of users, used for quick bulk-assignment when shar
 
 Owner and members see a group; only the owner changes or deletes it (`403` for members). A member can only leave it ([`DELETE /groups/:id/members/me`](#delete-apiv1groupsidmembersme)). Anyone else gets `404`.
 
-Because a group grants no access by itself, **leaving a group changes no recipe rights**: recipes that were shared through the group stay shared with the former member as individual editor/viewer entries. To drop those as well, the user leaves each recipe via [`DELETE /recipes/:id/members/me`](#delete-apiv1recipesidmembersme). (Checked for Foodly-FE #543: no recipe access is derived from `group_members`; the table is only read by the group endpoints and the `filters.group` search filter.) After leaving, the group's recipe filter is computed without the former member.
+Because a group grants no access by itself, **leaving a group changes no recipe rights**: recipes that were shared through the group stay shared with the former member as individual editor/viewer entries. To drop those as well, the user leaves each recipe via [`DELETE /recipes/:id/members/me`](#delete-apiv1recipesidmembersme). No recipe access is derived from group membership; it is only read by the group endpoints and the `filters.group` search filter. After leaving, that filter is computed without the former member.
 
 ### `GET /api/v1/groups`
 
