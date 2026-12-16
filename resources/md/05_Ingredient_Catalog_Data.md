@@ -89,9 +89,9 @@ app does not write to the database; it produces a **change list** (JSON, format 
 {
   "version": 1,
   "createdAt": "2026-12-16T22:00:00Z",
-  "newEntries": [{ "name": "Tahin", "plural": null, "category": "saucen_wuerzmittel", "aliases": ["Tahini"] }],
+  "newEntries": [{ "name": "Yuzu", "plural": null, "category": "obst", "aliases": ["Yuzu-Zitrone"] }],
   "newAliases": [{ "ingredient": "Zwiebel", "alias": "Haushaltszwiebel" }],
-  "links": [{ "key": "tahini, hell", "ingredient": "Tahin", "displayName": "Tahini", "suffix": "hell" }],
+  "links": [{ "key": "yuzu-zitrone, abrieb", "ingredient": "Yuzu", "displayName": "Yuzu-Zitrone", "suffix": "Abrieb" }],
   "ignored": ["salz und pfeffer"]
 }
 ```
@@ -100,7 +100,7 @@ app does not write to the database; it produces a **change list** (JSON, format 
   categories.
 - `links[].key` is the `key` of `GET /admin/ingredient-texts`, unchanged. The migration matches lines with the same SQL
   expression, `lower(regexp_replace(btrim(text), '\s+', ' ', 'g'))`. `suffix` (or `null`) becomes the line's text,
-  `displayName` (or `null`) its spelling, if that alias exists.
+  `displayName` (or `null`) its spelling, if that alias exists. An empty `suffix` counts as `null`.
 - `ignored` is only for the app; the script does not use it.
 - The list holds no recipe ids, users or amounts. Keep it that way in the PR and the issue: the list itself, nothing
   from the recipes.
@@ -112,11 +112,16 @@ app does not write to the database; it produces a **change list** (JSON, format 
    (at the end of their category's block, empty fields) and aliases to `ingredients.json`. Unknown ingredient names,
    collisions of a name, plural or alias with the catalog or within the list (case-insensitive, spaces ignored) and
    unknown categories are errors; nothing is written then. It prints a `TODO` line per new entry.
-3. Research and fill the new entries' fields: `weightPlural` (if there is a plural), density, piece weight, unit
-   weights, nutrition incl. `saturatedFat`, `nutritionSource` (sources as in [Licence and origin](#licence-and-origin)).
-4. `python3 resources/data/apply_catalog_changes.py migration resources/data/changes/<date>.json <NNN_slug>` (next
-   free migration number, e.g. `029_catalog_changes_2026_12_20`) runs the check, writes
-   `src/db/migrations/<NNN_slug>.sql`, registers it in `src/db/mod.rs`, regenerates 015/024 and runs the check again.
+3. Research and fill the new entries' fields (only theirs: the migration carries nothing else to existing databases; a
+   change to an existing entry needs its own migration): `weightPlural` (if there is a plural), density, piece weight,
+   unit weights, nutrition incl. `saturatedFat`, `nutritionSource` (sources as in [Licence and
+   origin](#licence-and-origin)).
+4. `python3 resources/data/apply_catalog_changes.py migration resources/data/changes/<date>.json <NNN_slug>` (next free
+   migration number, e.g. `029_catalog_changes_2026_12_20`; a number already in use is refused) checks the list again
+   (so a links-only list may skip step 2: keys in key form and not twice, known ingredients, `displayName` a name,
+   plural or alias of its ingredient, no `$` anywhere since the SQL runs inside `DO $migration$`), runs the check,
+   writes `src/db/migrations/<NNN_slug>.sql`, registers it in `src/db/mod.rs`, regenerates 015/024 and runs the check
+   again.
 5. `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, then the PR with
    `Closes P1umPudding/Foodly-FE#<issue of the list>`. After merge and deploy the lines are linked and drop out of
    „Freitexte“.

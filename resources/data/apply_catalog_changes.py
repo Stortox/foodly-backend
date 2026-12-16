@@ -57,12 +57,57 @@ def write_catalog(path, data):
     Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding='utf-8')
 
 
+def is_key(s):
+    """True if s is what the key expression of GET /admin/ingredient-texts yields (lowercase, trimmed, single
+    spaces)."""
+    return s == ' '.join(s.split()).lower()
+
+
 def validate_list(changes):
+    """Shape and types of the list, without the catalog. Every string ends up in SQL inside `DO $migration$`, so a
+    `$` (recipe text can hold anything) is refused outright."""
     if not isinstance(changes, dict) or changes.get('version') != 1:
         raise ChangeListError('not a change list of version 1')
     for key in ('newEntries', 'newAliases', 'links'):
-        if not isinstance(changes.get(key, []), list):
-            raise ChangeListError(f'{key} must be a list')
+        items = changes.get(key, [])
+        if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+            raise ChangeListError(f'{key} must be a list of objects')
+
+    def text(value, what, optional=False):
+        if value is None and optional:
+            return
+        if not isinstance(value, str) or not value.strip():
+            raise ChangeListError(f'{what} must be a non-empty string{" or null" if optional else ""}, not {value!r}')
+        if '$' in value:
+            raise ChangeListError(f'{what} {value!r} contains "$", which the migration cannot carry')
+
+    for e in changes.get('newEntries', []):
+        text(e.get('name'), 'newEntries: name')
+        text(e.get('plural'), f'new entry "{e["name"]}": plural', optional=True)
+        aliases = e.get('aliases', [])
+        if not isinstance(aliases, list):
+            raise ChangeListError(f'new entry "{e["name"]}": aliases must be a list')
+        for alias in aliases:
+            text(alias, f'new entry "{e["name"]}": alias')
+    for a in changes.get('newAliases', []):
+        text(a.get('ingredient'), 'newAliases: ingredient')
+        text(a.get('alias'), f'newAliases of "{a["ingredient"]}": alias')
+    keys = set()
+    for link in changes.get('links', []):
+        text(link.get('key'), 'links: key')
+        key = link['key']
+        if not is_key(key):
+            raise ChangeListError(f'links: key {key!r} is not a key of GET /admin/ingredient-texts '
+                                  '(lowercase, trimmed, single spaces)')
+        if key in keys:
+            raise ChangeListError(f'links: key "{key}" twice')
+        keys.add(key)
+        text(link.get('ingredient'), f'links: ingredient for key "{key}"')
+        for field in ('displayName', 'suffix'):
+            # An empty suffix means "no text left", the same as null.
+            if field == 'suffix' and isinstance(link.get(field), str) and not link[field].strip():
+                link[field] = None
+            text(link.get(field), f'links: {field} for key "{key}"', optional=True)
 
 
 def catalog_forms(data):
@@ -116,16 +161,9 @@ def check_names(changes, data):
                      if norm(n) == norm(a['ingredient']))
         claim(a.get('alias') or '', owner, 'alias')
 
-    keys = set()
     for link in changes.get('links', []):
-        key = link.get('key')
-        if not isinstance(key, str) or not key:
-            raise ChangeListError('links: every link needs its key')
-        if key in keys:
-            raise ChangeListError(f'links: key "{key}" twice')
-        keys.add(key)
-        if norm(link.get('ingredient') or '') not in names:
-            raise ChangeListError(f'links: unknown ingredient "{link.get("ingredient")}" for key "{key}"')
+        if norm(link['ingredient']) not in names:
+            raise ChangeListError(f'links: unknown ingredient "{link["ingredient"]}" for key "{link["key"]}"')
     return names
 
 
@@ -174,6 +212,16 @@ def migration_sql(changes, data, claim, list_name):
     for item in changes.get('newAliases', []) + changes.get('links', []):
         if norm(item['ingredient']) not in by_name:
             raise ChangeListError(f'unknown ingredient "{item["ingredient"]}": run merge first')
+    for link in changes.get('links', []):
+        # The name or plural as spelling is the same as none (display_name stays NULL); anything else must be one of
+        # the entry's aliases or of the list's new aliases for it.
+        entry = by_name[norm(link['ingredient'])]
+        display = link.get('displayName')
+        forms = [entry['name'], entry['plural'] or '', *entry['aliases'],
+                 *(a['alias'] for a in changes.get('newAliases', []) if norm(a['ingredient']) == norm(entry['name']))]
+        if display is not None and norm(display) not in map(norm, forms):
+            raise ChangeListError(f'links: displayName "{display}" for key "{link["key"]}" is not an alias of '
+                                  f'"{link["ingredient"]}"')
 
     nutrient_columns = NUTRIENT_COLUMNS + [('saturatedFat', 'saturated_fat_100g', 1)]
     columns = (['name', 'name_plural', 'weight_plural', 'category', 'density_g_per_ml', 'piece_weight_g']
@@ -260,6 +308,9 @@ def migration_sql(changes, data, claim, list_name):
     if not parts:
         raise ChangeListError('the list changes nothing')
     body = '\n\n'.join(parts)
+    # Catalog fields of new entries are not checked by validate_list; nothing may end the dollar quote.
+    if '$' in body:
+        raise ChangeListError('a value contains "$", which the migration cannot carry')
     return f"""-- GENERATED by resources/data/apply_catalog_changes.py from the catalog change list {list_name}
 -- (admin app, Foodly-FE #529). Review it like hand-written SQL; regenerate rather than edit.
 --
@@ -294,6 +345,7 @@ def register(slug):
 def run(script, *args):
     result = subprocess.run([sys.executable, str(HERE / script), *args], capture_output=True, text=True)
     sys.stdout.write(result.stdout)
+    sys.stderr.write(result.stderr)
     if result.returncode != 0:
         sys.exit(f'{script} failed')
 
@@ -322,6 +374,12 @@ def main(argv=None):
         if not args.slug or not re.fullmatch(r'\d{3}_[a-z0-9_]+', args.slug):
             raise ChangeListError('migration needs a slug like 029_catalog_changes')
         if not args.out:
+            if args.catalog != str(JSON_PATH):
+                raise ChangeListError('--catalog needs --out (015/024 are always generated from ingredients.json)')
+            taken = sorted(p.name for p in MIGRATIONS.glob(f'{args.slug[:3]}_*.sql'))
+            if taken:
+                raise ChangeListError(f'migration number {args.slug[:3]} is taken ({", ".join(taken)}); '
+                                      'use the next free one')
             run('check_ingredients.py', args.catalog)
         sql = migration_sql(changes, data, args.slug, Path(args.list).name)
     except ChangeListError as e:
