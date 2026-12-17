@@ -104,16 +104,14 @@ pub async fn run_migrations(pool: &DbPool) -> anyhow::Result<()> {
 /// without an icon gets its [`canonical_tag_name`] spelling, so recipe saves and existing tags
 /// follow the same rule. Tags that become the same tag (same name after [`normalize_tag`], case
 /// ignored) are merged as in 018: the curated one wins, else the smallest id; the losers' recipes
-/// move to the winner with their smallest position, and an abbreviation spelled in capitals in
-/// any of them wins ([`with_acronyms`]). Renaming cascades to `recipe_tags` (029), whose
+/// move to the winner with their smallest position. Renaming cascades to `recipe_tags` (029), whose
 /// triggers bump the recipes' `sync_version` (025). Done in Rust, not SQL, because SQL
 /// `lower()`/`upper()` follow the database's locale.
 ///
 /// [`canonical_tag_name`]: crate::services::validation::canonical_tag_name
 /// [`normalize_tag`]: crate::services::validation::normalize_tag
-/// [`with_acronyms`]: crate::services::validation::with_acronyms
 pub async fn canonicalize_tags(conn: &mut AsyncPgConnection) -> anyhow::Result<()> {
-    use crate::services::validation::{canonical_tag_name, normalize_tag, with_acronyms};
+    use crate::services::validation::{canonical_tag_name, normalize_tag};
     use diesel::OptionalExtension;
     use diesel::sql_types::{Bool, Text};
     use diesel_async::AsyncConnection;
@@ -172,10 +170,7 @@ pub async fn canonicalize_tags(conn: &mut AsyncPgConnection) -> anyhow::Result<(
             if winner.curated {
                 continue;
             }
-            // The abbreviation form wins (#714): `bbq  sauce` merged with `BBQ sauce` is `BBQ sauce`.
-            let target = losers.iter().fold(canonical_tag_name(&winner.id), |name, t| {
-                with_acronyms(&name, &canonical_tag_name(&t.id))
-            });
+            let target = canonical_tag_name(&winner.id);
             if target == winner.id {
                 continue;
             }

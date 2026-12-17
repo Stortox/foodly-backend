@@ -776,29 +776,26 @@ Create a new recipe. The authenticated user becomes the `owner`.
 > **Canonical tag spelling** (Foodly-FE #714, „Satzanfang groß, Rest klein“; `canonical_tag_name` in
 > `src/services/validation.rs`, the FE applies the same rule offline, #700):
 > 1. Normalize as above.
-> 2. Every word (separated by spaces) lowercase, except a word of 2 to 4 letters written all in capitals, which stays
->    (`BBQ`, `XXL`, `SÜSS`). A word with anything but letters is never kept (`5MIN` → `5min`; `LOW-CARB` is one word →
->    `low-carb`). Not when every word of 2 or more letters of a longer name is in capitals: that is shouting, not
->    abbreviations (`LOW CARB` → `Low carb`; `x BBQ` → `X BBQ`, which stays as it is).
+> 2. Everything lowercase.
 > 3. The first letter that starts a word part (not right after a letter or digit) uppercase, unless its capital is
 >    more than one character (`ß`).
+>
+> There is **no exception for abbreviations** (owner decision on #714): `BBQ` → `Bbq`, `REIS` → `Reis`. Tags in
+> capitals exist only as curated tags (with an icon), which keep the admin's name.
 >
 > | Input | Canonical | Input | Canonical |
 > |---|---|---|---|
 > | `vegan`, `VEGAN`, ` Vegan ` | `Vegan` | `ÄPFEL`, `äpfel` | `Äpfel` |
-> | `low carb`, `Low Carb`, `LOW CARB` | `Low carb` | `SÜSS` | `SÜSS` |
-> | `bbq` | `Bbq` | `BBQ sauce` | `BBQ sauce` |
-> | `XXL BBQ` | `Xxl bbq` | `LOW & CARB` | `Low & carb` |
-> | `schnell & einfach` | `Schnell & einfach` | `LOW-CARB` | `Low-carb` |
-> | `5 minuten` | `5 Minuten` | `5MIN` | `5min` |
-> | `(vegan)` | `(Vegan)` | `#meal  PREP` | `Meal PREP` |
+> | `low carb`, `Low Carb`, `LOW CARB` | `Low carb` | `SÜSS` | `Süss` |
+> | `bbq`, `BBQ` | `Bbq` | `BBQ sauce` | `Bbq sauce` |
+> | `REIS` | `Reis` | `LOW-CARB` | `Low-carb` |
+> | `schnell & einfach` | `Schnell & einfach` | `5MIN` | `5min` |
+> | `5 minuten` | `5 Minuten` | `#meal  PREP` | `Meal prep` |
+> | `(vegan)` | `(Vegan)` | `süß` | `Süß` |
 >
-> An existing tag is matched case-insensitively and keeps its spelling, except that **the abbreviation form always
-> wins**: an entry whose canonical form differs from an existing tag without an icon only in words of 2 to 4 letters
-> written in capitals renames that tag (`Bbq` exists, `BBQ` is saved → the tag becomes `BBQ` for every recipe, whose
-> `syncVersion` moves); the other way round (`bbq` against `BBQ`) the tag stays `BBQ`. So the result does not depend on
-> the order of saves. Curated tags are never renamed. Migration 029 renamed every existing tag without an icon to its
-> canonical spelling once (see `04_Database_Layout.md`).
+> An existing tag is matched case-insensitively and keeps its spelling; a save never renames a tag. Migration 029
+> renamed every existing tag without an icon to its canonical spelling once (see `04_Database_Layout.md`), so after it
+> every tag is canonical or curated, whichever spelling was saved first.
 
 ---
 

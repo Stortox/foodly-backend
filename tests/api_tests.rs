@@ -8830,7 +8830,7 @@ mod free_tags {
         assert_eq!(status, StatusCode::OK, "{json}");
         assert_eq!(
             json["tags"],
-            serde_json::json!(["Vegan", "Low carb", "BBQ sauce", "Äpfel"])
+            serde_json::json!(["Vegan", "Low carb", "Bbq sauce", "Äpfel"])
         );
         let (status, json) = save(&app, &token, id, &["bbq & grill", "vegan", "äpfel"]).await;
         assert_eq!(status, StatusCode::OK, "{json}");
@@ -8840,14 +8840,15 @@ mod free_tags {
         );
         assert_eq!(
             tag_ids(&state).await,
-            ["BBQ & Grill", "BBQ sauce", "Low carb", "Vegan", "Äpfel"]
+            ["BBQ & Grill", "Bbq sauce", "Low carb", "Vegan", "Äpfel"]
         );
     }
 
-    /// The abbreviation form always wins (#714 clarification), in either order
-    /// of saves; curated tags are never renamed.
+    /// No exception for abbreviations (#714, owner decision): `BBQ` and `bbq`
+    /// are one tag `Bbq` in either order of saves, an existing tag is never
+    /// renamed by a save, and curated tags keep their capitals.
     #[tokio::test]
-    async fn abbreviation_form_wins_in_both_orders() {
+    async fn abbreviations_get_no_exception() {
         let state = test_state().await;
         let app = app(state.clone());
         let (token, _) = register_test_user(&app, "A", "a@example.com", "password123").await;
@@ -8860,45 +8861,26 @@ mod free_tags {
             .unwrap();
         exec_sql(
             &state,
-            "INSERT INTO tags (id, svg) VALUES ('Xxl grill', 'abc')",
+            "INSERT INTO tags (id, svg) VALUES ('XXL Grill', 'abc')",
         )
         .await;
 
-        // "bbq" first: the tag is "Bbq"; "BBQ" later renames it for every recipe.
-        let (_, json) = save(&app, &token, first, &["bbq", "bbq sauce"]).await;
-        assert_eq!(json["tags"], serde_json::json!(["Bbq", "Bbq sauce"]));
+        let (_, json) = save(&app, &token, first, &["BBQ", "REIS"]).await;
+        assert_eq!(json["tags"], serde_json::json!(["Bbq", "Reis"]));
         let before = sync_version(&app, &token, first).await;
-        let (status, json) = save(&app, &other, second, &["BBQ", "BBQ sauce", "XXL grill"]).await;
+        let (status, json) = save(&app, &other, second, &["bbq", "Reis", "xxl grill"]).await;
         assert_eq!(status, StatusCode::OK, "{json}");
         assert_eq!(
             json["tags"],
-            serde_json::json!(["BBQ", "BBQ sauce", "Xxl grill"])
+            serde_json::json!(["Bbq", "Reis", "XXL Grill"])
         );
-        assert_eq!(
-            get_recipe_json(&app, &token, first).await["tags"],
-            serde_json::json!(["BBQ", "BBQ sauce"])
-        );
-        assert!(sync_version(&app, &token, first).await > before);
-
-        // "bbq" afterwards keeps "BBQ".
-        let (_, json) = save(&app, &token, first, &["bbq", "Bbq sauce"]).await;
-        assert_eq!(json["tags"], serde_json::json!(["BBQ", "BBQ sauce"]));
-        // Both spellings in one payload, the lowercase one first: one tag in capitals.
+        assert_eq!(sync_version(&app, &token, first).await, before);
+        // Both spellings in one payload: one tag.
         let (_, json) = save(&app, &token, first, &["grill gut", "GRILL gut", "Ok"]).await;
         assert_eq!(json["tags"], serde_json::json!(["Grill gut", "Ok"]));
-        let (_, json) = save(&app, &token, first, &["vom bbq grill", "vom BBQ grill"]).await;
-        assert_eq!(json["tags"], serde_json::json!(["Vom BBQ grill"]));
-        assert_eq!(
-            tag_ids(&state).await,
-            [
-                "BBQ",
-                "BBQ sauce",
-                "Grill gut",
-                "Ok",
-                "Vom BBQ grill",
-                "Xxl grill"
-            ]
-        );
+        let mut ids = tag_ids(&state).await;
+        ids.sort();
+        assert_eq!(ids, ["Bbq", "Grill gut", "Ok", "Reis", "XXL Grill"]);
     }
 
     /// 029 on data from before it: tags without an icon are renamed to the
@@ -8957,7 +8939,7 @@ mod free_tags {
             tag_ids(&state).await,
             [
                 "BBQ & Grill",
-                "BBQ sauce",
+                "Bbq sauce",
                 "Low carb",
                 "Suppe",
                 "Vegan",
@@ -8969,7 +8951,7 @@ mod free_tags {
             // "low Carb" (winner, 3) and "LOW  CARB" (0) on one recipe: the smaller position.
             (
                 r2,
-                serde_json::json!(["Low carb", "BBQ & Grill", "BBQ sauce"]),
+                serde_json::json!(["Low carb", "BBQ & Grill", "Bbq sauce"]),
             ),
             (r3, serde_json::json!(["Äpfel"])),
         ] {
@@ -9003,7 +8985,7 @@ mod free_tags {
             tag_ids(&state).await,
             [
                 "BBQ & Grill",
-                "BBQ sauce",
+                "Bbq sauce",
                 "Low carb",
                 "Suppe",
                 "Vegan",

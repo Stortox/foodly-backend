@@ -62,72 +62,19 @@ pub fn normalize_tag(raw: &str) -> String {
         .join(" ")
 }
 
-/// The spelling a new tag gets (Foodly-FE #714, „Satzanfang groß, Rest klein“), in three steps:
+/// The spelling a new tag gets (Foodly-FE #714, „Satzanfang groß, Rest klein“): [`normalize_tag`],
+/// everything lowercase, then the first letter that starts a word part (not right after a letter
+/// or digit) uppercase: `LOW CARB` → `Low carb`, `BBQ` → `Bbq`, `5 minuten` → `5 Minuten`,
+/// `(vegan)` → `(Vegan)`, `5min` stays. A letter whose capital has several characters (`ß` →
+/// `SS`) stays lowercase, so the result is stable when canonicalized again.
 ///
-/// 1. [`normalize_tag`].
-/// 2. Every word lowercase, except a word of 2 to 4 letters written all in capitals (`BBQ`, `XXL`).
-///    Words are separated by spaces (`LOW-CARB` is one word); a word with anything but letters is
-///    never kept (`5MIN` → `5min`). Not when every word of 2 or more letters of a longer name is
-///    in capitals: that is shouting (`LOW CARB` → `Low carb`, while `SÜSS` and `BBQ sauce` stay).
-/// 3. The first letter that starts a word part (not right after a letter or digit) uppercase,
-///    unless its capital has several characters (`ß`): `5 minuten` → `5 Minuten`, `(vegan)` →
-///    `(Vegan)`, `5min` stays.
-///
-/// Curated tags (with an icon) keep the admin's name and never pass through here. Step 2 follows
-/// [`TAG_ACRONYM_RULE`].
+/// No exception for abbreviations (owner decision on #714): those come only from curated tags
+/// (with an icon), which keep the admin's name and never pass through here.
 #[must_use]
 pub fn canonical_tag_name(raw: &str) -> String {
-    canonical_tag_name_with(raw, TAG_ACRONYM_RULE)
-}
-
-/// Which words step 2 of [`canonical_tag_name`] keeps in capitals. The rule is an open owner
-/// decision (#714), hence one switch; [`with_acronyms`] follows it by itself because it only
-/// takes over words the canonical form kept.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[cfg_attr(not(test), allow(dead_code))]
-pub enum AcronymRule {
-    /// No exception: every word lowercase (abbreviations only through curated tags).
-    None,
-    /// Words of 2 to 4 capitals stay, unless the whole name is shouted (`LOW CARB`).
-    Mixed,
-    /// Words of 2 to 4 capitals always stay (`LOW CARB` stays).
-    Literal,
-}
-
-/// The rule in force, see [`AcronymRule`].
-pub const TAG_ACRONYM_RULE: AcronymRule = AcronymRule::Mixed;
-
-fn canonical_tag_name_with(raw: &str, rule: AcronymRule) -> String {
-    let normalized = normalize_tag(raw);
-    let words: Vec<&str> = normalized.split(' ').collect();
-    // Words of a single letter do not count: step 3 may capitalize them (`x BBQ` → `X BBQ`), and
-    // the result must stay as it is when canonicalized again.
-    let lettered: Vec<&&str> = words
-        .iter()
-        .filter(|w| w.chars().filter(|c| c.is_alphabetic()).count() >= 2)
-        .collect();
-    let shouted = lettered.len() > 1 && lettered.iter().all(|w| !w.chars().any(char::is_lowercase));
-    let lowered = words
-        .iter()
-        .map(|&word| {
-            let keep = match rule {
-                AcronymRule::None => false,
-                AcronymRule::Mixed => !shouted && is_acronym(word),
-                AcronymRule::Literal => is_acronym(word),
-            };
-            if keep {
-                word.to_owned()
-            } else {
-                word.to_lowercase()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    // The first letter that starts a word part: not right after a letter or digit (`5min` stays,
-    // `5 minuten` → `5 Minuten`, `(vegan)` → `(Vegan)`).
+    let lowered = normalize_tag(raw).to_lowercase();
     let mut previous = None::<char>;
     let first = lowered.char_indices().find(|&(_, c)| {
-        // A capital of several characters (`ß` → `SS`) would not survive a second pass.
         let starts = c.is_alphabetic()
             && !previous.is_some_and(char::is_alphanumeric)
             && c.to_uppercase().count() == 1;
@@ -141,35 +88,6 @@ fn canonical_tag_name_with(raw: &str, rule: AcronymRule) -> String {
         }
         None => lowered,
     }
-}
-
-/// A word kept in capitals by [`canonical_tag_name`]: 2 to 4 letters, all uppercase.
-fn is_acronym(word: &str) -> bool {
-    (2..=4).contains(&word.chars().count())
-        && word.chars().all(|c| c.is_alphabetic() && c.is_uppercase())
-}
-
-/// `existing` with the abbreviations of `canonical` (Foodly-FE #714: the abbreviation form always
-/// wins, whoever saved first): where both have the same words apart from case, a word that is an
-/// abbreviation in `canonical` (`BBQ`) replaces the one in `existing` (`Bbq`). Anything else keeps
-/// `existing` as it is, so `"bbq"` never lowers an existing `"BBQ"`.
-#[must_use]
-pub fn with_acronyms(existing: &str, canonical: &str) -> String {
-    let old: Vec<&str> = existing.split(' ').collect();
-    let new: Vec<&str> = canonical.split(' ').collect();
-    if old.len() != new.len()
-        || old
-            .iter()
-            .zip(&new)
-            .any(|(o, n)| o.to_lowercase() != n.to_lowercase())
-    {
-        return existing.to_owned();
-    }
-    old.iter()
-        .zip(&new)
-        .map(|(&o, &n)| if is_acronym(n) { n } else { o })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 /// Minimum length of a password in bytes (register and password change).
@@ -255,26 +173,23 @@ mod tests {
             ("Low Carb", "Low carb"),
             ("LOW CARB", "Low carb"),
             ("bbq", "Bbq"),
-            ("BBQ sauce", "BBQ sauce"),
-            ("grill XXL", "Grill XXL"),
+            ("BBQ", "Bbq"),
+            ("BBQ sauce", "Bbq sauce"),
+            ("grill XXL", "Grill xxl"),
+            ("REIS", "Reis"),
             ("schnell & einfach", "Schnell & einfach"),
             ("ÄPFEL", "Äpfel"),
             ("äpfel", "Äpfel"),
-            ("SÜSS", "SÜSS"),
+            ("SÜSS", "Süss"),
             ("süß", "Süß"),
             ("LOW-CARB", "Low-carb"),
             ("5MIN", "5min"),
-            ("XXL BBQ", "Xxl bbq"),
-            ("LOW & CARB", "Low & carb"),
-            ("BBQ & Grill", "BBQ & grill"),
             ("5 minuten", "5 Minuten"),
             ("(vegan)", "(Vegan)"),
-            ("x BBQ", "X BBQ"),
-            ("3 x BBQ", "3 X BBQ"),
+            ("x BBQ", "X bbq"),
             ("ßa", "ßa"),
-            ("#meal  PREP", "Meal PREP"),
+            ("#meal  PREP", "Meal prep"),
             ("A", "A"),
-            ("Ab", "Ab"),
         ] {
             assert_eq!(canonical_tag_name(raw), canonical, "{raw:?}");
             assert_eq!(
@@ -285,48 +200,6 @@ mod tests {
         }
         assert_eq!(canonical_tag_name("   "), "");
         assert_eq!(canonical_tag_name("#"), "");
-    }
-
-    #[test]
-    fn other_acronym_rules() {
-        for (raw, none, literal) in [
-            ("LOW CARB", "Low carb", "LOW CARB"),
-            ("BBQ sauce", "Bbq sauce", "BBQ sauce"),
-            ("SÜSS", "Süss", "SÜSS"),
-            ("x BBQ", "X bbq", "X BBQ"),
-            ("vegan", "Vegan", "Vegan"),
-        ] {
-            assert_eq!(
-                canonical_tag_name_with(raw, AcronymRule::None),
-                none,
-                "{raw:?}"
-            );
-            assert_eq!(
-                canonical_tag_name_with(raw, AcronymRule::Literal),
-                literal,
-                "{raw:?}"
-            );
-            for (rule, out) in [(AcronymRule::None, none), (AcronymRule::Literal, literal)] {
-                assert_eq!(
-                    canonical_tag_name_with(out, rule),
-                    out,
-                    "idempotent {out:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn acronyms_win_over_existing_spellings() {
-        assert_eq!(with_acronyms("Bbq", "BBQ"), "BBQ");
-        assert_eq!(with_acronyms("BBQ", "Bbq"), "BBQ");
-        assert_eq!(with_acronyms("Bbq sauce", "BBQ sauce"), "BBQ sauce");
-        assert_eq!(with_acronyms("Grill xxl", "Grill XXL"), "Grill XXL");
-        assert_eq!(with_acronyms("Süss", "SÜSS"), "SÜSS");
-        // Shouting gives no abbreviations, other words are no match.
-        assert_eq!(with_acronyms("Low carb", "Low carb"), "Low carb");
-        assert_eq!(with_acronyms("Bbq", "BBQ sauce"), "Bbq");
-        assert_eq!(with_acronyms("Low  Carb", "LOW Carb"), "Low  Carb");
     }
 
     #[test]

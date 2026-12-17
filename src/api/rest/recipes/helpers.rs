@@ -275,8 +275,6 @@ struct ResolvedTag {
     name: String,
     #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
     id: Option<String>,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Bool>)]
-    curated: Option<bool>,
 }
 
 /// Looks up each `(raw, normalized, canonical)` triple case-insensitively,
@@ -291,11 +289,11 @@ async fn lookup_tags(
     conn: &mut AsyncPgConnection,
 ) -> Result<Vec<ResolvedTag>, AppError> {
     Ok(diesel::sql_query(
-        "SELECT n.name, t.id, t.curated \
+        "SELECT n.name, t.id \
          FROM unnest($1::text[], $2::text[], $3::text[]) \
               WITH ORDINALITY AS n(raw, name, canonical, ord) \
          LEFT JOIN LATERAL ( \
-             SELECT id, svg IS NOT NULL AS curated FROM tags \
+             SELECT id FROM tags \
              WHERE lower(id) IN (lower(n.raw), lower(n.name), lower(n.canonical)) \
              ORDER BY lower(id) = lower(n.raw) DESC, lower(id) = lower(n.name) DESC LIMIT 1 \
          ) t ON true \
@@ -323,9 +321,7 @@ pub(super) async fn resolve_tags(
     tags: &[String],
     conn: &mut AsyncPgConnection,
 ) -> Result<Vec<String>, AppError> {
-    use crate::services::validation::{
-        MAX_TAG_CHARS, canonical_tag_name, normalize_tag, with_acronyms,
-    };
+    use crate::services::validation::{MAX_TAG_CHARS, canonical_tag_name, normalize_tag};
 
     let names: Vec<String> = tags.iter().map(|t| normalize_tag(t)).collect();
     let canonical: Vec<String> = tags.iter().map(|t| canonical_tag_name(t)).collect();
@@ -365,33 +361,6 @@ pub(super) async fn resolve_tags(
         .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(&missing)
         .execute(conn)
         .await?;
-        resolved = lookup_tags(tags, &names, &canonical, conn).await?;
-    }
-
-    // The abbreviation form always wins (#714): an entry `BBQ` renames an existing `Bbq` (not
-    // curated), whichever came first. Renaming cascades to recipe_tags (029) and bumps those
-    // recipes' sync_version. Sorted so two saves renaming the same tags lock them in one order;
-    // the lookup afterwards picks up the new ids, also when a concurrent save renamed first.
-    let mut renames: Vec<(String, String)> = resolved
-        .iter()
-        .zip(&canonical)
-        .filter(|(r, _)| r.curated == Some(false))
-        .filter_map(|(r, c)| {
-            let id = r.id.as_ref()?;
-            let upgraded = with_acronyms(id, c);
-            (upgraded != *id).then(|| (id.clone(), upgraded))
-        })
-        .collect();
-    renames.sort();
-    renames.dedup_by(|a, b| a.0 == b.0);
-    if !renames.is_empty() {
-        for (old, new) in &renames {
-            diesel::sql_query("UPDATE tags SET id = $2 WHERE id = $1 AND svg IS NULL")
-                .bind::<diesel::sql_types::Text, _>(old)
-                .bind::<diesel::sql_types::Text, _>(new)
-                .execute(conn)
-                .await?;
-        }
         resolved = lookup_tags(tags, &names, &canonical, conn).await?;
     }
 

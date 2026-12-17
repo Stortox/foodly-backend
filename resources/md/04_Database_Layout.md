@@ -94,10 +94,10 @@ CREATE TABLE tags (
 > so it uses the same `canonical_tag_name` as recipe saves rather than SQL `lower()`/`upper()`, which follow the
 > database's locale. Every tag without an icon gets its canonical spelling; tags that become the same tag (equal after
 > normalizing, case ignored, e.g. `low  Carb` and `LOW CARB`) are merged as in 018: the curated one, else the smallest
-> id wins, the losers' recipes move over with the smallest position per recipe, and an abbreviation in capitals in any
-> of them wins (`bbq  sauce` + `BBQ sauce` → `BBQ sauce`). Should the new name already be held by another tag in the
+> id wins, the losers' recipes move over with the smallest position per recipe (`bbq  sauce` + `BBQ sauce` →
+> `Bbq sauce`). Should the new name already be held by another tag in the
 > database's `lower()` (locales differ from Rust's lowercase), the tag is merged into that one instead of failing the
-> start. Recipe saves upgrade a tag to the abbreviation form the same way (see `02_API_Design.md`).
+> start.
 
 ---
 
