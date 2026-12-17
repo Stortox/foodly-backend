@@ -66,7 +66,8 @@ pub fn normalize_tag(raw: &str) -> String {
 /// everything lowercase, then the first letter that starts a word part (not right after a letter
 /// or digit) uppercase: `LOW CARB` → `Low carb`, `BBQ` → `Bbq`, `5 minuten` → `5 Minuten`,
 /// `(vegan)` → `(Vegan)`, `5min` stays. A letter whose capital has several characters (`ß` →
-/// `SS`) stays lowercase, so the result is stable when canonicalized again.
+/// `SS`) stays lowercase and no later letter is raised instead (`ßa b` stays), so the result is
+/// stable when canonicalized again.
 ///
 /// No exception for abbreviations (owner decision on #714): those come only from curated tags
 /// (with an icon), which keep the admin's name and never pass through here.
@@ -75,18 +76,16 @@ pub fn canonical_tag_name(raw: &str) -> String {
     let lowered = normalize_tag(raw).to_lowercase();
     let mut previous = None::<char>;
     let first = lowered.char_indices().find(|&(_, c)| {
-        let starts = c.is_alphabetic()
-            && !previous.is_some_and(char::is_alphanumeric)
-            && c.to_uppercase().count() == 1;
+        let starts = c.is_alphabetic() && !previous.is_some_and(char::is_alphanumeric);
         previous = Some(c);
         starts
     });
     match first {
-        Some((i, c)) => {
+        Some((i, c)) if c.to_uppercase().count() == 1 => {
             let rest = &lowered[i + c.len_utf8()..];
             format!("{}{}{rest}", &lowered[..i], c.to_uppercase())
         }
-        None => lowered,
+        _ => lowered,
     }
 }
 
@@ -188,6 +187,7 @@ mod tests {
             ("(vegan)", "(Vegan)"),
             ("x BBQ", "X bbq"),
             ("ßa", "ßa"),
+            ("ßa b", "ßa b"),
             ("#meal  PREP", "Meal prep"),
             ("A", "A"),
         ] {

@@ -278,8 +278,8 @@ struct ResolvedTag {
 }
 
 /// Looks up each `(raw, normalized, canonical)` triple case-insensitively,
-/// preferring a tag that matches the raw entry: tags from before #567 need not
-/// be normalized (`"Low  Carb"`), and a client sending such an id back must
+/// preferring a tag that matches the raw entry: curated tags need not be
+/// normalized (`"BBQ  & Grill"`), and a client sending such an id back must
 /// keep it. The canonical form is matched too because `lower()` follows the
 /// database's locale, which may leave `Ä` and `ä` apart.
 async fn lookup_tags(
@@ -345,7 +345,8 @@ pub(super) async fn resolve_tags(
                 "tags must be at most {MAX_TAG_CHARS} characters"
             )));
         }
-        // The first spelling in the payload wins; rows go in in a fixed order
+        // All new names are canonical, so spellings of one tag in the payload
+        // are the same string; rows go in in a fixed order
         // so two saves creating the same tags cannot deadlock. ON CONFLICT
         // covers the unique index on lower(id) when a concurrent save created
         // the tag first; read committed lets the second lookup see it.

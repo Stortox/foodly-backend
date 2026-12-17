@@ -97,7 +97,8 @@ CREATE TABLE tags (
 > id wins, the losers' recipes move over with the smallest position per recipe (`bbq  sauce` + `BBQ sauce` →
 > `Bbq sauce`). Should the new name already be held by another tag in the
 > database's `lower()` (locales differ from Rust's lowercase), the tag is merged into that one instead of failing the
-> start.
+> start. Two curated tags that differ only in whitespace or a leading `#` are merged like this too; the
+> loser's icon is dropped and logged.
 
 ---
 
