@@ -1,17 +1,21 @@
 use crate::error::AppError;
 use crate::models::recipe::{
-    CreateRecipe, CreateSection, IngredientRef, Nutrition, Recipe, RecipeIngredient, Section,
+    CreateRecipe, CreateSection, ImageRef, IngredientRef, Nutrition, Recipe, RecipeIngredient,
+    RecipeRole, Section,
 };
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
+use diesel::dsl::sql;
+use diesel::expression::SqlLiteral;
 use diesel::prelude::*;
 use diesel::result::OptionalExtension;
+use diesel::sql_types::{Double, Nullable, Numeric};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use std::collections::HashSet;
 
 use crate::schema::{
-    image_uploaders, images, ingredients, recipe_editors, recipe_images, recipe_ingredients,
-    recipe_tags, recipe_viewers, recipes, sections, steps,
+    image_uploaders, images, ingredients, recipe_access, recipe_images, recipe_ingredients,
+    recipe_tags, recipes, sections, steps,
 };
 
 /// Rejects payloads over the field limits in [`crate::services::validation`]:
@@ -21,6 +25,7 @@ pub(super) fn validate_recipe_limits(payload: &CreateRecipe) -> Result<(), AppEr
     use crate::services::validation::{
         MAX_RECIPE_INGREDIENTS, MAX_RECIPE_NOTES, MAX_RECIPE_SECTIONS, MAX_RECIPE_STEPS,
         MAX_RECIPE_TAGS, MAX_TEXT_CHARS, MAX_TITLE_CHARS, check_max_chars, check_opt_max_chars,
+        check_two_decimals,
     };
 
     for (field, count, max) in [
@@ -42,6 +47,10 @@ pub(super) fn validate_recipe_limits(payload: &CreateRecipe) -> Result<(), AppEr
     check_opt_max_chars("source", payload.source.as_deref(), MAX_TEXT_CHARS)?;
     check_opt_max_chars("time", payload.time.as_deref(), MAX_TEXT_CHARS)?;
     check_opt_max_chars("sizeText", payload.size_text.as_deref(), MAX_TEXT_CHARS)?;
+    check_opt_max_chars("sizeNote", payload.size_note.as_deref(), MAX_TEXT_CHARS)?;
+    if let Some(size) = payload.size_number {
+        check_two_decimals("sizeNumber", size)?;
+    }
     for note in &payload.notes {
         check_max_chars("notes", note, MAX_TEXT_CHARS)?;
     }
@@ -62,6 +71,11 @@ pub(super) fn validate_recipe_limits(payload: &CreateRecipe) -> Result<(), AppEr
                 MAX_TEXT_CHARS,
             )?;
             check_opt_max_chars("ingredients.unit", item.unit.as_deref(), MAX_TEXT_CHARS)?;
+            check_opt_max_chars(
+                "ingredients.displayName",
+                item.display_name.as_deref(),
+                MAX_TEXT_CHARS,
+            )?;
         }
         steps += section.steps.len();
         ingredients += section.ingredients.len();
@@ -158,6 +172,7 @@ pub(super) async fn insert_section(
                     recipe_ingredients::amount_prefix.eq(ing.amount_prefix.clone()),
                     recipe_ingredients::unit.eq(ing.unit.clone()),
                     recipe_ingredients::position.eq(i_pos as i32),
+                    recipe_ingredients::display_name.eq(ing.display_name.clone()),
                 )
             })
             .collect();
@@ -201,10 +216,12 @@ pub(super) async fn fetch_sections(
                 recipe_ingredients::amount,
                 recipe_ingredients::amount_prefix,
                 recipe_ingredients::unit,
+                recipe_ingredients::display_name,
             ))
             .load::<(
                 i64,
                 Option<i64>,
+                Option<String>,
                 Option<String>,
                 Option<String>,
                 Option<String>,
@@ -216,7 +233,16 @@ pub(super) async fn fetch_sections(
         let ings: Vec<RecipeIngredient> = ing_rows
             .into_iter()
             .map(
-                |(id, ingredient_id, ingredient_name, text, amount, amount_prefix, unit)| {
+                |(
+                    id,
+                    ingredient_id,
+                    ingredient_name,
+                    text,
+                    amount,
+                    amount_prefix,
+                    unit,
+                    display_name,
+                )| {
                     RecipeIngredient {
                         id,
                         ingredient: ingredient_id.map(|iid| IngredientRef {
@@ -227,6 +253,7 @@ pub(super) async fn fetch_sections(
                         amount,
                         amount_prefix,
                         unit,
+                        display_name,
                     }
                 },
             )
@@ -250,26 +277,31 @@ struct ResolvedTag {
     id: Option<String>,
 }
 
-/// Looks up each `(raw, normalized)` pair case-insensitively, preferring a tag
-/// that matches the raw entry: tags from before #567 need not be normalized
-/// (`"Low  Carb"`), and a client sending such an id back must keep it.
+/// Looks up each `(raw, normalized, canonical)` triple case-insensitively,
+/// preferring a tag that matches the raw entry: curated tags need not be
+/// normalized (`"BBQ  & Grill"`), and a client sending such an id back must
+/// keep it. The canonical form is matched too because `lower()` follows the
+/// database's locale, which may leave `Ä` and `ä` apart.
 async fn lookup_tags(
     raw: &[String],
     names: &[String],
+    canonical: &[String],
     conn: &mut AsyncPgConnection,
 ) -> Result<Vec<ResolvedTag>, AppError> {
     Ok(diesel::sql_query(
         "SELECT n.name, t.id \
-         FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS n(raw, name, ord) \
+         FROM unnest($1::text[], $2::text[], $3::text[]) \
+              WITH ORDINALITY AS n(raw, name, canonical, ord) \
          LEFT JOIN LATERAL ( \
              SELECT id FROM tags \
-             WHERE lower(id) IN (lower(n.raw), lower(n.name)) \
-             ORDER BY lower(id) = lower(n.raw) DESC LIMIT 1 \
+             WHERE lower(id) IN (lower(n.raw), lower(n.name), lower(n.canonical)) \
+             ORDER BY lower(id) = lower(n.raw) DESC, lower(id) = lower(n.name) DESC LIMIT 1 \
          ) t ON true \
          ORDER BY n.ord",
     )
     .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(raw)
     .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(names)
+    .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(canonical)
     .load(conn)
     .await?)
 }
@@ -277,19 +309,22 @@ async fn lookup_tags(
 /// Maps user-entered tags to tag ids, creating the unknown ones.
 ///
 /// Each tag is normalized ([`normalize_tag`]) and matched case-insensitively,
-/// so an existing tag keeps its spelling. Returns the ids in input order
+/// so an existing tag keeps its spelling; a new one is created in its
+/// [`canonical_tag_name`] spelling (#714). Returns the ids in input order
 /// without duplicates. 422 for a tag that is empty after normalizing, or new
 /// and longer than [`MAX_TAG_CHARS`].
 ///
 /// [`normalize_tag`]: crate::services::validation::normalize_tag
+/// [`canonical_tag_name`]: crate::services::validation::canonical_tag_name
 /// [`MAX_TAG_CHARS`]: crate::services::validation::MAX_TAG_CHARS
 pub(super) async fn resolve_tags(
     tags: &[String],
     conn: &mut AsyncPgConnection,
 ) -> Result<Vec<String>, AppError> {
-    use crate::services::validation::{MAX_TAG_CHARS, normalize_tag};
+    use crate::services::validation::{MAX_TAG_CHARS, canonical_tag_name, normalize_tag};
 
     let names: Vec<String> = tags.iter().map(|t| normalize_tag(t)).collect();
+    let canonical: Vec<String> = tags.iter().map(|t| canonical_tag_name(t)).collect();
     if names.iter().any(String::is_empty) {
         return Err(AppError::Unprocessable("tags cannot be empty".into()));
     }
@@ -297,11 +332,12 @@ pub(super) async fn resolve_tags(
         return Ok(Vec::new());
     }
 
-    let mut resolved = lookup_tags(tags, &names, conn).await?;
+    let mut resolved = lookup_tags(tags, &names, &canonical, conn).await?;
     let missing: Vec<String> = resolved
         .iter()
-        .filter(|r| r.id.is_none())
-        .map(|r| r.name.clone())
+        .zip(&canonical)
+        .filter(|(r, _)| r.id.is_none())
+        .map(|(_, c)| c.clone())
         .collect();
     if !missing.is_empty() {
         if missing.iter().any(|m| m.chars().count() > MAX_TAG_CHARS) {
@@ -309,7 +345,8 @@ pub(super) async fn resolve_tags(
                 "tags must be at most {MAX_TAG_CHARS} characters"
             )));
         }
-        // The first spelling in the payload wins; rows go in in a fixed order
+        // All new names are canonical, so spellings of one tag in the payload
+        // are the same string; rows go in in a fixed order
         // so two saves creating the same tags cannot deadlock. ON CONFLICT
         // covers the unique index on lower(id) when a concurrent save created
         // the tag first; read committed lets the second lookup see it.
@@ -325,7 +362,7 @@ pub(super) async fn resolve_tags(
         .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(&missing)
         .execute(conn)
         .await?;
-        resolved = lookup_tags(tags, &names, conn).await?;
+        resolved = lookup_tags(tags, &names, &canonical, conn).await?;
     }
 
     let mut seen = HashSet::new();
@@ -503,108 +540,94 @@ pub(super) async fn replace_recipe_sections(
     Ok(())
 }
 
+/// The recipe's tag names in their stored order.
+pub(super) async fn fetch_tags(
+    r_id: i64,
+    conn: &mut AsyncPgConnection,
+) -> Result<Vec<String>, AppError> {
+    Ok(recipe_tags::table
+        .filter(recipe_tags::recipe_id.eq(r_id))
+        .order(recipe_tags::position.asc())
+        .select(recipe_tags::tag_id)
+        .load(conn)
+        .await?)
+}
+
+/// The recipe's main image and its gallery in order.
+pub(super) async fn fetch_images(
+    r_id: i64,
+    main_image_id: Option<i64>,
+    conn: &mut AsyncPgConnection,
+) -> Result<(Option<ImageRef>, Vec<ImageRef>), AppError> {
+    let main_image = match main_image_id {
+        Some(image_id) => images::table
+            .filter(images::id.eq(image_id))
+            .select((images::id, images::hash, images::name))
+            .first::<(i64, String, Option<String>)>(conn)
+            .await
+            .optional()?
+            .map(|(id, hash, name)| ImageRef { id, hash, name }),
+        None => None,
+    };
+    let gallery = recipe_images::table
+        .inner_join(images::table)
+        .filter(recipe_images::recipe_id.eq(r_id))
+        .order(recipe_images::position.asc())
+        .select((images::id, images::hash, images::name))
+        .load::<(i64, String, Option<String>)>(conn)
+        .await?
+        .into_iter()
+        .map(|(id, hash, name)| ImageRef { id, hash, name })
+        .collect();
+    Ok((main_image, gallery))
+}
+
+/// The recipe's owner and the user's effective role on it (view
+/// `recipe_access`: owner, direct and group shares, highest role wins), `None`
+/// without access. 404 when the recipe does not exist. Every access check
+/// goes through here, so no route derives roles on its own.
+pub(super) async fn effective_role(
+    r_id: i64,
+    u_id: i64,
+    conn: &mut AsyncPgConnection,
+) -> Result<(i64, Option<RecipeRole>), AppError> {
+    let (owner_id, role): (i64, Option<String>) = recipes::table
+        .left_join(
+            recipe_access::table.on(recipe_access::recipe_id
+                .eq(recipes::id)
+                .and(recipe_access::user_id.eq(u_id))),
+        )
+        .filter(recipes::id.eq(r_id))
+        .select((recipes::owner_id, recipe_access::role.nullable()))
+        .first(conn)
+        .await
+        .optional()?
+        .ok_or_else(|| AppError::NotFound("Recipe not found".into()))?;
+    Ok((owner_id, role.as_deref().and_then(RecipeRole::from_db)))
+}
+
 /// Read access as for `GET /recipes/{id}`: 404 when the recipe does not exist,
-/// 403 unless the user is owner, editor or viewer. Returns the owner id.
+/// 403 without any role. Returns the owner id.
 pub(super) async fn check_can_read(
     r_id: i64,
     u_id: i64,
     conn: &mut AsyncPgConnection,
 ) -> Result<i64, AppError> {
-    let owner_id: i64 = recipes::table
-        .filter(recipes::id.eq(r_id))
-        .select(recipes::owner_id)
-        .first(conn)
-        .await
-        .optional()?
-        .ok_or_else(|| AppError::NotFound("Recipe not found".into()))?;
-
-    if owner_id == u_id {
-        return Ok(owner_id);
+    match effective_role(r_id, u_id, conn).await? {
+        (owner_id, Some(_)) => Ok(owner_id),
+        (_, None) => Err(AppError::Forbidden),
     }
-
-    let is_shared: bool = diesel::select(
-        diesel::dsl::exists(
-            recipe_editors::table
-                .filter(recipe_editors::recipe_id.eq(r_id))
-                .filter(recipe_editors::user_id.eq(u_id)),
-        )
-        .or(diesel::dsl::exists(
-            recipe_viewers::table
-                .filter(recipe_viewers::recipe_id.eq(r_id))
-                .filter(recipe_viewers::user_id.eq(u_id)),
-        )),
-    )
-    .first(conn)
-    .await?;
-
-    if !is_shared {
-        return Err(AppError::Forbidden);
-    }
-    Ok(owner_id)
 }
 
+/// 404 for an unknown recipe, 403 unless the user is owner or editor.
 pub(super) async fn check_can_edit(
     r_id: i64,
     u_id: i64,
     conn: &mut AsyncPgConnection,
 ) -> Result<(), AppError> {
-    let owner_id: i64 = recipes::table
-        .filter(recipes::id.eq(r_id))
-        .select(recipes::owner_id)
-        .first(conn)
-        .await
-        .optional()?
-        .ok_or_else(|| AppError::NotFound("Recipe not found".into()))?;
-
-    let is_editor: bool = diesel::select(diesel::dsl::exists(
-        recipe_editors::table
-            .filter(recipe_editors::recipe_id.eq(r_id))
-            .filter(recipe_editors::user_id.eq(u_id)),
-    ))
-    .first(conn)
-    .await?;
-
-    if owner_id != u_id && !is_editor {
-        return Err(AppError::Forbidden);
-    }
-    Ok(())
-}
-
-/// 404 for an unknown recipe, 403 unless the user is owner, editor or viewer.
-pub(super) async fn check_can_view(
-    r_id: i64,
-    u_id: i64,
-    conn: &mut AsyncPgConnection,
-) -> Result<(), AppError> {
-    let owner_id: i64 = recipes::table
-        .filter(recipes::id.eq(r_id))
-        .select(recipes::owner_id)
-        .first(conn)
-        .await
-        .optional()?
-        .ok_or_else(|| AppError::NotFound("Recipe not found".into()))?;
-
-    if owner_id == u_id {
-        return Ok(());
-    }
-    let is_shared: bool = diesel::select(
-        diesel::dsl::exists(
-            recipe_editors::table
-                .filter(recipe_editors::recipe_id.eq(r_id))
-                .filter(recipe_editors::user_id.eq(u_id)),
-        )
-        .or(diesel::dsl::exists(
-            recipe_viewers::table
-                .filter(recipe_viewers::recipe_id.eq(r_id))
-                .filter(recipe_viewers::user_id.eq(u_id)),
-        )),
-    )
-    .first(conn)
-    .await?;
-    if is_shared {
-        Ok(())
-    } else {
-        Err(AppError::Forbidden)
+    match effective_role(r_id, u_id, conn).await?.1 {
+        Some(RecipeRole::Owner | RecipeRole::Editor) => Ok(()),
+        _ => Err(AppError::Forbidden),
     }
 }
 
@@ -663,8 +686,9 @@ pub(super) async fn update_recipe_metadata(
             recipes::time_display.eq(payload.time.clone()),
             recipes::work_minutes.eq(payload.work_minutes),
             recipes::overall_minutes.eq(payload.overall_minutes),
-            recipes::size_number.eq(payload.size_number),
+            recipes::size_number.eq(size_number_value(payload.size_number)),
             recipes::size_text.eq(payload.size_text.clone()),
+            recipes::size_note.eq(payload.size_note.clone()),
             recipes::notes.eq(payload.notes.clone()),
             recipes::main_image_id.eq(payload.main_image),
             recipes::updated_at.eq(diesel::dsl::now),
@@ -690,6 +714,7 @@ pub(super) fn create_recipe_copy(original: Recipe) -> CreateRecipe {
         overall_minutes: original.overall_minutes,
         size_number: original.size_number,
         size_text: original.size_text,
+        size_note: original.size_note,
         notes: original.notes,
         main_image: original.main_image.map(|img| img.id),
         images: original.images.into_iter().map(|img| img.id).collect(),
@@ -707,6 +732,7 @@ pub(super) fn create_recipe_copy(original: Recipe) -> CreateRecipe {
                         amount: i.amount,
                         amount_prefix: i.amount_prefix,
                         unit: i.unit,
+                        display_name: i.display_name,
                     })
                     .collect(),
                 steps: s.steps,
@@ -715,4 +741,159 @@ pub(super) fn create_recipe_copy(original: Recipe) -> CreateRecipe {
         nutrition: Some(original.nutrition),
         base_updated_at: None,
     }
+}
+
+#[derive(QueryableByName)]
+struct CatalogMatch {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    key: String,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    ingredient_id: i64,
+    /// The alias in its catalog spelling, `None` for a name or plural match.
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+    alias: Option<String>,
+}
+
+const fn invalid_display_name(message: String) -> AppError {
+    AppError::Coded(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "INVALID_DISPLAY_NAME",
+        message,
+    )
+}
+
+/// Checks and normalizes the ingredient lines of a recipe save (create,
+/// update, copy with a body) against the catalog (Foodly-FE #607):
+///
+/// - `displayName` of a linked line must be an alias of that entry (any
+///   case) and is stored in the catalog's spelling; the entry's name or
+///   plural is stored as `None`, anything else is `422 INVALID_DISPLAY_NAME`.
+///   A free-text line must not have one. A blank value counts as missing.
+/// - A free-text line whose whole text (trimmed, any case) is the name,
+///   plural or alias of exactly **one** entry gets linked to it, with the
+///   alias as `displayName` and no `text`. Ambiguous and partial matches
+///   stay free text.
+///
+/// Matching runs in SQL with `lower()`, like the catalog's unique indexes.
+pub(super) async fn link_ingredient_lines(
+    sections: &mut [CreateSection],
+    conn: &mut AsyncPgConnection,
+) -> Result<(), AppError> {
+    let mut keys: Vec<String> = Vec::new();
+    for line in sections.iter_mut().flat_map(|s| s.ingredients.iter_mut()) {
+        if line
+            .display_name
+            .as_deref()
+            .is_some_and(|d| d.trim().is_empty())
+        {
+            line.display_name = None;
+        }
+        match (line.ingredient, &line.display_name, &line.text) {
+            (None, Some(_), _) => {
+                return Err(invalid_display_name(
+                    "displayName needs an ingredient".into(),
+                ));
+            }
+            (Some(_), Some(display), _) => keys.push(display.trim().to_string()),
+            (None, None, Some(text)) if !text.trim().is_empty() => {
+                keys.push(text.trim().to_string());
+            }
+            _ => {}
+        }
+    }
+    if keys.is_empty() {
+        return Ok(());
+    }
+    keys.sort_unstable();
+    keys.dedup();
+
+    let matches: Vec<CatalogMatch> = diesel::sql_query(
+        "SELECT k.key, f.ingredient_id, f.alias
+         FROM unnest($1::text[]) AS k (key)
+         JOIN (SELECT id AS ingredient_id, name AS form, NULL::text AS alias FROM ingredients
+               UNION ALL
+               SELECT id, name_plural, NULL FROM ingredients WHERE name_plural IS NOT NULL
+               UNION ALL
+               SELECT ingredient_id, alias, alias FROM ingredient_aliases) AS f
+           ON lower(f.form) = lower(k.key)",
+    )
+    .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(&keys)
+    .load(conn)
+    .await?;
+    let mut by_key: std::collections::HashMap<&str, Vec<&CatalogMatch>> =
+        std::collections::HashMap::new();
+    for m in &matches {
+        by_key.entry(m.key.as_str()).or_default().push(m);
+    }
+    // The spelling to store for `ingredient_id`: `Some(None)` for its name or
+    // plural, `Some(Some(alias))` for an alias, `None` if `key` is neither.
+    let spelling = |key: &str, ingredient_id: i64| -> Option<Option<String>> {
+        let mut forms = by_key
+            .get(key)?
+            .iter()
+            .filter(|m| m.ingredient_id == ingredient_id)
+            .peekable();
+        forms.peek()?;
+        let mut alias = None;
+        for form in forms {
+            match &form.alias {
+                None => return Some(None),
+                Some(a) => alias = Some(a.clone()),
+            }
+        }
+        Some(alias)
+    };
+
+    for line in sections.iter_mut().flat_map(|s| s.ingredients.iter_mut()) {
+        match line.ingredient {
+            Some(ingredient_id) => {
+                if let Some(display) = &line.display_name {
+                    line.display_name = spelling(display.trim(), ingredient_id).ok_or_else(|| {
+                        invalid_display_name(format!(
+                            "displayName {display:?} is not an alias of ingredient {ingredient_id}"
+                        ))
+                    })?;
+                }
+            }
+            None => {
+                let Some(key) = line.text.as_deref().map(str::trim) else {
+                    continue;
+                };
+                let Some(found) = by_key.get(key) else {
+                    continue;
+                };
+                let ids: HashSet<i64> = found.iter().map(|m| m.ingredient_id).collect();
+                if let [ingredient_id] = ids.into_iter().collect::<Vec<_>>()[..] {
+                    line.display_name = spelling(key, ingredient_id).flatten();
+                    line.ingredient = Some(ingredient_id);
+                    line.text = None;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `recipes.size_number` for a `select`: the column is NUMERIC(6,2) (#634), read as `float8`
+/// because diesel's `Numeric` needs the bigdecimal crate (as in the catalog query). Only valid
+/// in queries on the unaliased `recipes` table.
+pub(super) fn size_number_f64() -> SqlLiteral<Nullable<Double>> {
+    sql("recipes.size_number::float8")
+}
+
+type SizeNumberValue = SqlLiteral<
+    Nullable<Numeric>,
+    diesel::expression::UncheckedBind<
+        SqlLiteral<Nullable<Numeric>>,
+        diesel::dsl::AsExprOf<Option<f64>, Nullable<Double>>,
+    >,
+>;
+
+/// `recipes.size_number` for an insert or update. The value goes in as `float8` and Postgres
+/// converts it with 15 significant digits (2.555, not 2.55499…) before NUMERIC(6,2) rounds
+/// half away from zero, so 2.555 is stored as 2.56.
+pub(super) fn size_number_value(size: Option<f64>) -> SizeNumberValue {
+    sql::<Nullable<Numeric>>("CAST(")
+        .bind::<Nullable<Double>, _>(size)
+        .sql(" AS numeric)")
 }

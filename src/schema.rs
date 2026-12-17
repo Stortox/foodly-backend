@@ -8,6 +8,7 @@ diesel::table! {
         password_hash -> Text,
         profile_picture -> Nullable<Text>,
         created_at -> Timestamptz,
+        disabled_at -> Nullable<Timestamptz>,
     }
 }
 
@@ -37,6 +38,7 @@ diesel::table! {
         nutrition_source -> Nullable<Text>,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
+        saturated_fat_100g -> Nullable<Numeric>,
     }
 }
 
@@ -76,13 +78,15 @@ diesel::table! {
         time_display -> Nullable<Text>,
         work_minutes -> Nullable<Integer>,
         overall_minutes -> Nullable<Integer>,
-        size_number -> Nullable<Integer>,
+        size_number -> Nullable<Numeric>,
         size_text -> Nullable<Text>,
         notes -> Array<Nullable<Text>>,
         main_image_id -> Nullable<BigInt>,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
         nutrition -> Nullable<Jsonb>,
+        sync_version -> BigInt,
+        size_note -> Nullable<Text>,
     }
 }
 
@@ -114,6 +118,7 @@ diesel::table! {
         amount_prefix -> Nullable<Text>,
         unit -> Nullable<Text>,
         position -> Integer,
+        display_name -> Nullable<Text>,
     }
 }
 
@@ -220,6 +225,63 @@ diesel::table! {
 }
 
 diesel::table! {
+    shopping_lists (id) {
+        id -> BigInt,
+        user_id -> Nullable<BigInt>,
+        group_id -> Nullable<BigInt>,
+        name -> Text,
+        version -> BigInt,
+        created_by -> Nullable<BigInt>,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    shopping_list_items (id) {
+        id -> BigInt,
+        list_id -> BigInt,
+        position -> Integer,
+        name -> Text,
+        ingredient_id -> Nullable<BigInt>,
+        category -> Text,
+        amount -> Nullable<Numeric>,
+        unit -> Nullable<Text>,
+        note -> Nullable<Text>,
+        checked -> Bool,
+        checked_by -> Nullable<BigInt>,
+        checked_at -> Nullable<Timestamptz>,
+        created_by -> Nullable<BigInt>,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    shopping_list_item_sources (item_id, recipe_id) {
+        item_id -> BigInt,
+        recipe_id -> BigInt,
+        meal_plan_entry_id -> Nullable<BigInt>,
+    }
+}
+
+diesel::table! {
+    meal_plan_entries (id) {
+        id -> BigInt,
+        user_id -> Nullable<BigInt>,
+        group_id -> Nullable<BigInt>,
+        date -> Date,
+        meal -> Text,
+        position -> Integer,
+        recipe_id -> Nullable<BigInt>,
+        text -> Nullable<Text>,
+        servings -> Nullable<Numeric>,
+        created_by -> Nullable<BigInt>,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
     groups (id) {
         id -> BigInt,
         name -> Text,
@@ -231,6 +293,39 @@ diesel::table! {
     group_members (group_id, user_id) {
         group_id -> BigInt,
         user_id -> BigInt,
+        added_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    recipe_groups (recipe_id, group_id) {
+        recipe_id -> BigInt,
+        group_id -> BigInt,
+        role -> Text,
+        added_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    recipe_public_links (id) {
+        id -> BigInt,
+        recipe_id -> BigInt,
+        token -> Text,
+        created_by -> Nullable<BigInt>,
+        created_at -> Timestamptz,
+        expires_at -> Nullable<Timestamptz>,
+        revoked_at -> Nullable<Timestamptz>,
+    }
+}
+
+// View from migration 019, not emitted by `diesel print-schema`: the
+// effective role (`owner`, `editor`, `viewer`) of a user on a recipe.
+diesel::table! {
+    recipe_access (recipe_id, user_id) {
+        recipe_id -> BigInt,
+        user_id -> BigInt,
+        role -> Text,
+        since -> Timestamptz,
     }
 }
 
@@ -290,6 +385,9 @@ diesel::allow_tables_to_appear_in_same_query!(
     ws_tickets,
     groups,
     group_members,
+    recipe_groups,
+    recipe_access,
+    recipe_public_links,
     invite_codes,
     image_uploaders,
     image_releases,

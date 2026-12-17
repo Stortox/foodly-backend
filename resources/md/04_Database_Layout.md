@@ -37,7 +37,8 @@ CREATE TABLE users (
     email           CITEXT      NOT NULL UNIQUE,
     password_hash   TEXT        NOT NULL,
     profile_picture TEXT,                          -- content hash; NULL = no picture
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    disabled_at     TIMESTAMPTZ                    -- 021: set while an admin disabled the account
 );
 
 CREATE INDEX idx_users_name_trgm ON users USING gin (name gin_trgm_ops);
@@ -84,8 +85,20 @@ CREATE TABLE tags (
 );
 ```
 
-> Tags are a fixed, server-curated catalog. `id = name` is a deliberate
-> simplification — see Open Questions in 03_Data_Models.md for the renaming caveat.
+> Tags are free and global: curated ones (with an icon) plus every tag a recipe save created, in the canonical spelling
+> (#714, see `02_API_Design.md`). `id = name` is a deliberate simplification — see Open Questions in 03_Data_Models.md
+> for the renaming caveat.
+>
+> **029 (canonical spellings):** the SQL file only makes the `recipe_tags` foreign key `ON UPDATE CASCADE`. The renaming
+> is a one-off in Rust right after the migrations (`canonicalize_tags` in `src/db/mod.rs`, claim `029_canonical_tags`),
+> so it uses the same `canonical_tag_name` as recipe saves rather than SQL `lower()`/`upper()`, which follow the
+> database's locale. Every tag without an icon gets its canonical spelling; tags that become the same tag (equal after
+> normalizing, case ignored, e.g. `low  Carb` and `LOW CARB`) are merged as in 018: the curated one, else the smallest
+> id wins, the losers' recipes move over with the smallest position per recipe (`bbq  sauce` + `BBQ sauce` →
+> `Bbq sauce`). Should the new name already be held by another tag in the
+> database's `lower()` (locales differ from Rust's lowercase), the tag is merged into that one instead of failing the
+> start. Two curated tags that differ only in whitespace or a leading `#` are merged like this too; the
+> loser's icon is dropped and logged.
 
 ---
 
@@ -109,13 +122,15 @@ CREATE TABLE ingredients (
     salt_100g        NUMERIC(5,2),
     nutrition_source TEXT,
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()  -- set by trigger on UPDATE
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),  -- set by trigger on UPDATE
+    saturated_fat_100g NUMERIC(5,1)          -- 024; CHECK: >= 0 and <= fat_100g when both are set
 );
 CREATE UNIQUE INDEX ingredients_name_lower_key ON ingredients (lower(name));
 ```
 
 > Global catalog, curated server-side through migrations (002 created it, 014 extended it, 015 loads the
-> starter list from `resources/data/ingredients.json`, see `05_Ingredient_Catalog_Data.md`). Users cannot add entries.
+> starter list from `resources/data/ingredients.json`, 022 adds aliases to existing databases, 024 adds and fills
+> `saturated_fat_100g`, see `05_Ingredient_Catalog_Data.md`). Users cannot add entries.
 > NULL always means "unknown", never 0. `ingredients_values_check` rejects blank names, `weight_plural` without a
 > plural, non-positive density/piece weight and negative nutrition values.
 
@@ -227,13 +242,15 @@ CREATE TABLE recipes (
     time_display     TEXT,                        -- human-readable (e.g. "45 min {Kochzeit}")
     work_minutes     INT,
     overall_minutes  INT,
-    size_number      INT,                         -- editable portion count; NULL = fixed descriptor
+    size_number      NUMERIC(6,2) CHECK (size_number > 0), -- editable portion count (2.5); NULL = fixed descriptor (026)
     size_text        TEXT,                         -- TagText label (e.g. "{Portionen}")
     notes            TEXT[]      NOT NULL DEFAULT '{}',
     main_image_id    BIGINT      REFERENCES images(id) ON DELETE SET NULL,
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
-    nutrition        JSONB                                 -- per serving, NULL = none (009)
+    nutrition        JSONB,                                -- per serving, NULL = none (009)
+    sync_version     BIGINT      NOT NULL DEFAULT 1,       -- 025, delta sync, maintained by triggers
+    size_note        TEXT                                  -- TagText reference size or form, display only (026)
 );
 
 CREATE INDEX idx_recipes_owner ON recipes(owner_id);
@@ -241,6 +258,21 @@ CREATE INDEX idx_recipes_main_image ON recipes(main_image_id);  -- 017, orphan c
 ```
 
 > `updated_at` is bumped only on **content** changes (name, sections, ingredients, etc.) — not on permission/sharing changes.
+
+> `sync_version` (025, Foodly-FE #624) grows with every change visible in `GET /recipes/:id` for any user, maintained
+> only by triggers so no write path can forget it:
+> - `recipes_bump_sync_version` (BEFORE UPDATE, row): any changed column, unless the statement already moves
+>   `sync_version` itself.
+> - Statement triggers with transition tables (`<table>_sync_version_ins/_upd/_del`, one bump per recipe and
+>   statement) on `sections`, `recipe_tags`, `recipe_images`, `recipe_editors`, `recipe_viewers`, `recipe_groups`,
+>   `user_ratings` (by `recipe_id`) and `steps`, `recipe_ingredients` (by `section_id` → `sections.recipe_id`).
+> - `ingredients_bump_sync_version` / `images_bump_sync_version` (AFTER UPDATE, row): a real change of an
+>   ingredient's `name` or an image's `name`/`hash` bumps the recipes that show it; the catalog upserts re-running
+>   at every start change nothing.
+>
+> Not wired up on purpose: per-user tables outside the detail (`recipe_notes`, `recipe_comments`,
+> `user_category_recipes`, `recipe_public_links`) and `group_members` (it changes `myRole`/`myAccessSince` only,
+> which `GET /recipes/sync-state` reports per user). A table that later becomes part of the detail needs triggers too.
 
 ---
 
@@ -251,12 +283,15 @@ Junction table for the many-to-many relationship between recipes and tags. Prese
 ```sql
 CREATE TABLE recipe_tags (
     recipe_id  BIGINT NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
-    tag_id     TEXT   NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    tag_id     TEXT   NOT NULL REFERENCES tags(id) ON DELETE CASCADE ON UPDATE CASCADE,  -- 029
     position   INT    NOT NULL DEFAULT 0,
 
     PRIMARY KEY (recipe_id, tag_id)
 );
 ```
+
+> Renaming a tag (029) carries its rows along; that is an UPDATE of `recipe_tags`, so the recipes' `sync_version`
+> moves (025) and clients pick up the new name with the delta sync. `updated_at` stays.
 
 ---
 
@@ -358,14 +393,23 @@ CREATE TABLE recipe_ingredients (
     amount        TEXT,               -- quantity as string (e.g. "500", "2-3")
     amount_prefix TEXT,               -- prefix before amount (e.g. "ca.")
     unit          TEXT,               -- unit string (e.g. "g", "EL")
-    position      INT    NOT NULL DEFAULT 0
+    position      INT    NOT NULL DEFAULT 0,
+    display_name  TEXT,               -- 023: alias the line was entered with, NULL = catalog name
+    CONSTRAINT recipe_ingredients_display_name_check
+        CHECK (display_name IS NULL OR ingredient_id IS NOT NULL)
 );
 
 CREATE INDEX idx_recipe_ingredients_section ON recipe_ingredients(section_id);
+CREATE INDEX idx_recipe_ingredients_ingredient ON recipe_ingredients(ingredient_id);  -- 023
 ```
 
 > `ingredient_id` uses `ON DELETE SET NULL`: if a catalog ingredient is ever
 > removed, the recipe line degrades to freetext rather than being deleted.
+>
+> `display_name` (023, Foodly-FE #607) is always an alias of the linked entry in the catalog's spelling; the API checks
+> it on write. Two triggers keep it that way: `recipe_ingredients_clear_display_name` clears it whenever
+> `ingredient_id` changes (including the `SET NULL` above), and `ingredient_aliases_clear_display_names` clears it when
+> its alias is deleted, renamed or moved (a change of case only takes the new spelling).
 
 ---
 
@@ -472,6 +516,7 @@ CREATE INDEX idx_groups_owner ON groups(owner_id);
 CREATE TABLE group_members (
     group_id BIGINT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
     user_id  BIGINT NOT NULL REFERENCES users(id)  ON DELETE CASCADE,
+    added_at TIMESTAMPTZ NOT NULL DEFAULT now(),  -- migration 019
 
     PRIMARY KEY (group_id, user_id)
 );
@@ -480,7 +525,144 @@ CREATE INDEX idx_group_members_user ON group_members(user_id);
 ```
 
 > The index on `user_id` supports `GET /api/v1/groups` (list groups where user
-> is owner **or** member).
+> is owner **or** member). `added_at` dates a member's access through the
+> group's recipe shares; `PUT /groups/:id` keeps it for members who stay.
+
+---
+
+### `recipe_groups`
+
+Recipes shared with groups (Foodly-FE #598, migration 019): one role per group.
+
+```sql
+CREATE TABLE recipe_groups (
+    recipe_id BIGINT      NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+    group_id  BIGINT      NOT NULL REFERENCES groups(id)  ON DELETE CASCADE,
+    role      TEXT        NOT NULL CHECK (role IN ('editor', 'viewer')),
+    added_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+    PRIMARY KEY (recipe_id, group_id)
+);
+
+CREATE INDEX idx_recipe_groups_group ON recipe_groups(group_id);
+```
+
+---
+
+### `recipe_public_links`
+
+Public read-only links to a recipe (Foodly-FE #515, migration 020). The token is stored in clear so active links can
+be copied again. A link is active while `revoked_at` is null and `expires_at` is null or in the future.
+`created_by` becomes null when that user is deleted; the link stays.
+
+```sql
+CREATE TABLE recipe_public_links (
+    id         BIGSERIAL   PRIMARY KEY,
+    recipe_id  BIGINT      NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+    token      TEXT        NOT NULL UNIQUE,
+    created_by BIGINT      REFERENCES users(id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at TIMESTAMPTZ,
+    revoked_at TIMESTAMPTZ
+);
+
+CREATE INDEX idx_recipe_public_links_recipe ON recipe_public_links(recipe_id);
+```
+
+---
+
+### `meal_plan_entries`
+
+The planner (Foodly-FE #658, migration 027). `date` is the user's calendar day, hence `DATE` without time zone.
+`position` is not unique: concurrent appends may share a value and are ordered by `id`. `servings` is read as
+`float8` like `recipes.size_number`.
+
+```sql
+CREATE TABLE meal_plan_entries (
+    id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id     BIGINT REFERENCES users(id) ON DELETE CASCADE,     -- personal plan
+    group_id    BIGINT REFERENCES groups(id) ON DELETE CASCADE,    -- group plan
+    date        DATE        NOT NULL,
+    meal        TEXT        NOT NULL,                              -- breakfast | lunch | dinner
+    position    INT         NOT NULL,
+    recipe_id   BIGINT REFERENCES recipes(id) ON DELETE CASCADE,
+    text        TEXT,                                              -- free text, 1–120 characters
+    servings    NUMERIC(6,2),
+    created_by  BIGINT REFERENCES users(id) ON DELETE SET NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (num_nonnulls(user_id, group_id) = 1),
+    CHECK (num_nonnulls(recipe_id, text) = 1),
+    CHECK (meal IN ('breakfast', 'lunch', 'dinner')),
+    CHECK (text IS NULL OR char_length(text) BETWEEN 1 AND 120),
+    CHECK (servings > 0)
+);
+
+CREATE INDEX idx_meal_plan_entries_user_date  ON meal_plan_entries(user_id, date)  WHERE user_id IS NOT NULL;
+CREATE INDEX idx_meal_plan_entries_group_date ON meal_plan_entries(group_id, date) WHERE group_id IS NOT NULL;
+CREATE INDEX idx_meal_plan_entries_recipe     ON meal_plan_entries(recipe_id);  -- cascade on recipe delete
+```
+
+---
+
+### `shopping_lists`, `shopping_list_items`, `shopping_list_item_sources`
+
+Shopping lists (Foodly-FE #659, migration 028). `version` is the list's ETag; statement triggers on items and sources
+(one bump per list and statement), a row trigger on the list (name) and one on `recipes.name` keep it current, so
+cascades from outside count too. `amount` is read as `float8` like `recipes.size_number`. The item category check
+repeats the list of `ingredients_category_check` (014) and is re-added on every start like it.
+
+```sql
+CREATE TABLE shopping_lists (
+    id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id     BIGINT REFERENCES users(id) ON DELETE CASCADE,     -- personal list
+    group_id    BIGINT REFERENCES groups(id) ON DELETE CASCADE,    -- group list
+    name        TEXT        NOT NULL,                              -- trimmed, 1–60 characters
+    version     BIGINT      NOT NULL DEFAULT 1,
+    created_by  BIGINT REFERENCES users(id) ON DELETE SET NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (num_nonnulls(user_id, group_id) = 1)
+);
+
+CREATE TABLE shopping_list_items (
+    id             BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    list_id        BIGINT      NOT NULL REFERENCES shopping_lists(id) ON DELETE CASCADE,
+    position       INT         NOT NULL,
+    name           TEXT        NOT NULL,                           -- 1–200 characters
+    ingredient_id  BIGINT REFERENCES ingredients(id) ON DELETE SET NULL,
+    category       TEXT        NOT NULL DEFAULT 'sonstiges',       -- catalog category list (014)
+    amount         NUMERIC(12,3) CHECK (amount > 0),
+    unit           TEXT,
+    note           TEXT,
+    checked        BOOLEAN     NOT NULL DEFAULT false,
+    checked_by     BIGINT REFERENCES users(id) ON DELETE SET NULL,
+    checked_at     TIMESTAMPTZ,
+    created_by     BIGINT REFERENCES users(id) ON DELETE SET NULL,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE shopping_list_item_sources (
+    item_id             BIGINT NOT NULL REFERENCES shopping_list_items(id) ON DELETE CASCADE,
+    recipe_id           BIGINT NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+    meal_plan_entry_id  BIGINT REFERENCES meal_plan_entries(id) ON DELETE SET NULL,
+    UNIQUE (item_id, recipe_id, meal_plan_entry_id)   -- NULLs distinct: deleting a plan entry never fails
+);
+```
+
+Indexes: lists by `user_id`/`group_id`, items by `(list_id, position)` and `ingredient_id`, sources by `recipe_id`
+and `meal_plan_entry_id`.
+
+---
+
+### View `recipe_access`
+
+The single source of a user's effective role on a recipe: one row per `(recipe_id, user_id)` with
+`role` (`owner` > `editor` > `viewer`, highest path wins) and `since` (earliest access over all paths). Paths are
+the owner (`recipes.created_at`), `recipe_editors`/`recipe_viewers` (`added_at`) and, for every `recipe_groups` row,
+the group owner (share `added_at`) and each member (later of share and membership `added_at`). Every access check,
+`GET /recipes`, `POST /recipes/search` (visibility, `accessRights`, `accessSince`) and the category
+assignment check read this view.
 
 ---
 
@@ -505,12 +687,14 @@ erDiagram
         text time_display
         int work_minutes
         int overall_minutes
-        int size_number
+        numeric size_number
         text size_text
+        text size_note
         text[] notes
         bigint main_image_id FK
         timestamptz created_at
         timestamptz updated_at
+        bigint sync_version
     }
 
     sections {
@@ -610,16 +794,31 @@ erDiagram
         bigint owner_id FK
     }
 
+    recipe_groups {
+        bigint recipe_id PK_FK
+        bigint group_id PK_FK
+        text role
+        timestamptz added_at
+    }
+
     users ||--o{ recipes : "owns"
     users ||--o{ user_categories : "has"
     users ||--o{ groups : "owns"
     users }o--o{ groups : "member of (group_members)"
+    users |o--o{ meal_plan_entries : "personal plan"
+    groups |o--o{ meal_plan_entries : "group plan"
+    recipes |o--o{ meal_plan_entries : "planned"
+    users |o--o{ shopping_lists : "personal list"
+    groups |o--o{ shopping_lists : "group list"
+    shopping_lists ||--o{ shopping_list_items : "contains"
+    shopping_list_items }o--o{ recipes : "for (shopping_list_item_sources)"
 
     recipes ||--o{ sections : "contains"
     recipes }o--o{ tags : "tagged (recipe_tags)"
     recipes }o--o{ images : "gallery (recipe_images)"
     recipes }o--o{ users : "editors (recipe_editors)"
     recipes }o--o{ users : "viewers (recipe_viewers)"
+    recipes }o--o{ groups : "shared with (recipe_groups)"
     recipes |o--|| images : "main_image"
 
     sections ||--o{ steps : "contains"
@@ -702,7 +901,16 @@ src/db/migrations/
 ├── 014_ingredient_catalog.sql    -- ALTER ingredients (plural, category, …), ingredient_aliases, ingredient_unit_weights
 ├── 015_ingredient_starter_list.sql -- generated starter list of catalog ingredients
 ├── 016_rating_quarters.sql       -- user_ratings.rating (1–5) → rating_quarters (4–20), values × 4, once
-└── 017_image_orphan_grace.sql    -- images.uploaded_at, image_releases + release triggers, indexes for the orphan cleanup
+├── 017_image_orphan_grace.sql    -- images.uploaded_at, image_releases + release triggers, indexes for the orphan cleanup
+│   …
+├── 022_ingredient_aliases.sql    -- one-off: more catalog aliases and Frühlingszwiebel "Stange" for databases from before #612
+├── 023_recipe_ingredient_display_name.sql -- recipe_ingredients.display_name + check, index on ingredient_id, clearing triggers
+├── 024_ingredient_saturated_fat.sql -- generated: ingredients.saturated_fat_100g + check, one-off fill from ingredients.json
+├── 025_recipe_sync_version.sql   -- recipes.sync_version + bump triggers on recipes, its child tables, ingredients.name, images.name
+├── 026_recipe_size_decimal.sql    -- recipes.size_number INT → NUMERIC(6,2) + check > 0 (once), recipes.size_note
+├── 027_meal_plan.sql             -- meal_plan_entries (personal and group plans) + checks and indexes
+├── 028_shopping_lists.sql        -- shopping_lists, items, sources + version triggers
+└── 029_canonical_tags.sql        -- recipe_tags FK ON UPDATE CASCADE; tag renaming as a one-off in Rust (#714)
 ```
 
 CHECK constraints that may change later (e.g. the ingredient category list in 014) are dropped and re-added on every

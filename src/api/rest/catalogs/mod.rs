@@ -2,11 +2,12 @@
 
 use crate::models::catalog::{CatalogResponse, Ingredient, NutritionPer100g, Tag, UnitWeight};
 use crate::services::storage;
+use crate::services::validation::normalize_tag;
 use crate::{AppState, error::AppError};
 use axum::{
     Json, Router,
     extract::{Extension, Path, Query, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderValue, header},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -15,7 +16,6 @@ use diesel::result::OptionalExtension;
 use diesel::sql_types::{BigInt, Bool, Double, Nullable, Text};
 use diesel_async::RunQueryDsl;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 use crate::schema::{ingredient_aliases, tags};
@@ -23,20 +23,36 @@ use crate::schema::{ingredient_aliases, tags};
 /// Configures and returns the Axum router for tags.
 pub fn tags_router() -> Router<AppState> {
     Router::new()
-        .route("/", get(list_tags))
+        .route(
+            "/",
+            get(list_tags).layer(axum::middleware::from_fn(
+                crate::api::rest::etag::conditional_get,
+            )),
+        )
         // Icons are maintained with the `tag-icon` CLI, not over the API.
         .route("/{id}/icon", get(get_tag_icon))
 }
 
 /// Configures and returns the Axum router for ingredients.
 pub fn ingredients_router() -> Router<AppState> {
-    Router::new().route("/", get(list_ingredients))
+    Router::new().route(
+        "/",
+        get(list_ingredients).layer(axum::middleware::from_fn(
+            crate::api::rest::etag::conditional_get,
+        )),
+    )
 }
 
 #[derive(Deserialize)]
 struct TagListQuery {
     sort: Option<String>,
+    q: Option<String>,
+    limit: Option<i64>,
 }
+
+/// Results of `GET /tags?q=` by default and at most.
+pub const TAG_SEARCH_DEFAULT_LIMIT: i64 = 10;
+pub const TAG_SEARCH_MAX_LIMIT: i64 = 50;
 
 #[derive(QueryableByName)]
 struct TagRow {
@@ -50,17 +66,34 @@ struct TagRow {
     own_count: i64,
 }
 
-/// Curated tags (with an icon) and tags on recipes the user can see as owner,
-/// editor or viewer, so tags of other people's private recipes never show.
-/// Ordered by name, or with `sort=usage` by own use, then all visible use.
+/// Without `q`: curated tags (with an icon) and tags on recipes the user can
+/// see, as before #694, so the list stays small. With `q`: a search over all
+/// tags of all users (Foodly-FE #694, option A), prefix matches first, then
+/// by use. Either way the numbers are global like hashtags: `recipeCount`
+/// counts all recipes with the tag, whoever can see them, `ownCount` the
+/// user's own. Only names and numbers are shown, never which recipes.
 async fn list_tags(
     State(state): State<AppState>,
     Extension(user_id): Extension<i64>,
     Query(query): Query<TagListQuery>,
 ) -> Result<Json<CatalogResponse<Tag>>, AppError> {
+    let search = query
+        .q
+        .as_deref()
+        .map(normalize_tag)
+        .filter(|q| !q.is_empty());
+    // `limit` belongs to the search, `sort` to the plain list; each is only
+    // checked where it applies.
+    let limit = query.limit.unwrap_or(TAG_SEARCH_DEFAULT_LIMIT);
+    if search.is_some() && !(1..=TAG_SEARCH_MAX_LIMIT).contains(&limit) {
+        return Err(AppError::Unprocessable(format!(
+            "limit must be between 1 and {TAG_SEARCH_MAX_LIMIT}"
+        )));
+    }
     let order = match query.sort.as_deref() {
         None | Some("name") => "t.id",
         Some("usage") => "own_count DESC, recipe_count DESC, t.id",
+        Some(_) if search.is_some() => "t.id",
         Some(other) => {
             return Err(AppError::Unprocessable(format!(
                 "sort must be one of name, usage (got {other:?})"
@@ -69,23 +102,45 @@ async fn list_tags(
     };
     let mut conn = state.pool.get().await?;
 
-    let rows = diesel::sql_query(format!(
-        "SELECT t.id, t.svg, \
+    // Counts over all recipes; `visible_count` only decides what the plain list shows.
+    let counts = "SELECT t.id, t.svg, \
                 count(r.id) AS recipe_count, \
-                count(r.id) FILTER (WHERE r.owner_id = $1) AS own_count \
+                count(r.id) FILTER (WHERE r.owner_id = $1) AS own_count, \
+                count(r.id) FILTER (WHERE EXISTS ( \
+                    SELECT 1 FROM recipe_access a WHERE a.recipe_id = r.id AND a.user_id = $1) \
+                ) AS visible_count \
          FROM tags t \
          LEFT JOIN recipe_tags rt ON rt.tag_id = t.id \
-         LEFT JOIN recipes r ON r.id = rt.recipe_id AND ( \
-             r.owner_id = $1 \
-             OR EXISTS (SELECT 1 FROM recipe_editors e WHERE e.recipe_id = r.id AND e.user_id = $1) \
-             OR EXISTS (SELECT 1 FROM recipe_viewers v WHERE v.recipe_id = r.id AND v.user_id = $1)) \
-         GROUP BY t.id, t.svg \
-         HAVING t.svg IS NOT NULL OR count(r.id) > 0 \
-         ORDER BY {order}"
-    ))
-    .bind::<BigInt, _>(user_id)
-    .load::<TagRow>(&mut conn)
-    .await?;
+         LEFT JOIN recipes r ON r.id = rt.recipe_id \
+         GROUP BY t.id, t.svg";
+    let rows = if let Some(search) = search {
+        // The same normalization as `normalize_tag`, so legacy spellings like
+        // "Low  Carb" are found by "low c".
+        diesel::sql_query(format!(
+            "SELECT id, svg, recipe_count, own_count FROM ( \
+                 SELECT c.*, lower(regexp_replace(btrim(regexp_replace(btrim(c.id), '^#', '')), '\\s+', ' ', 'g')) AS n \
+                 FROM ({counts}) c \
+                 WHERE c.svg IS NOT NULL OR c.recipe_count > 0 \
+             ) m \
+             WHERE strpos(m.n, lower($2)) > 0 \
+             ORDER BY strpos(m.n, lower($2)) = 1 DESC, recipe_count DESC, id \
+             LIMIT $3"
+        ))
+        .bind::<BigInt, _>(user_id)
+        .bind::<Text, _>(search)
+        .bind::<BigInt, _>(limit)
+        .load::<TagRow>(&mut conn)
+        .await?
+    } else {
+        diesel::sql_query(format!(
+            "SELECT id, svg, recipe_count, own_count FROM ({counts}) t \
+             WHERE t.svg IS NOT NULL OR t.visible_count > 0 \
+             ORDER BY {order}"
+        ))
+        .bind::<BigInt, _>(user_id)
+        .load::<TagRow>(&mut conn)
+        .await?
+    };
 
     let data = rows
         .into_iter()
@@ -123,6 +178,8 @@ struct IngredientRow {
     #[diesel(sql_type = Nullable<Double>)]
     fat_100g: Option<f64>,
     #[diesel(sql_type = Nullable<Double>)]
+    saturated_fat_100g: Option<f64>,
+    #[diesel(sql_type = Nullable<Double>)]
     carbs_100g: Option<f64>,
     #[diesel(sql_type = Nullable<Double>)]
     sugar_100g: Option<f64>,
@@ -146,12 +203,12 @@ struct UnitWeightRow {
     grams: f64,
 }
 
-/// The whole catalog, unpaginated (a few hundred entries), with an `ETag` over
-/// the response body: a matching `If-None-Match` gets `304 Not Modified`.
+/// The whole catalog, unpaginated (a few hundred entries). The route's
+/// [`conditional_get`](crate::api::rest::etag::conditional_get) layer adds the
+/// `ETag` and answers `304 Not Modified`.
 async fn list_ingredients(
     State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Response, AppError> {
+) -> Result<Json<CatalogResponse<Ingredient>>, AppError> {
     let mut conn = state.pool.get().await?;
 
     let rows = diesel::sql_query(
@@ -159,6 +216,7 @@ async fn list_ingredients(
                 density_g_per_ml::float8 AS density_g_per_ml, \
                 piece_weight_g::float8 AS piece_weight_g, \
                 kcal_100g::float8 AS kcal_100g, fat_100g::float8 AS fat_100g, \
+                saturated_fat_100g::float8 AS saturated_fat_100g, \
                 carbs_100g::float8 AS carbs_100g, sugar_100g::float8 AS sugar_100g, \
                 protein_100g::float8 AS protein_100g, fiber_100g::float8 AS fiber_100g, \
                 salt_100g::float8 AS salt_100g, nutrition_source \
@@ -210,6 +268,7 @@ async fn list_ingredients(
             nutrition_per_100g: NutritionPer100g {
                 kcal: row.kcal_100g,
                 fat: row.fat_100g,
+                saturated_fat: row.saturated_fat_100g,
                 carbs: row.carbs_100g,
                 sugar: row.sugar_100g,
                 protein: row.protein_100g,
@@ -221,44 +280,7 @@ async fn list_ingredients(
         })
         .collect();
 
-    let body =
-        serde_json::to_vec(&CatalogResponse { data }).map_err(|e| AppError::Internal(e.into()))?;
-    let etag = format!("\"{}\"", hex::encode(Sha256::digest(&body)));
-
-    let mut response = if if_none_match_hits(&headers, &etag) {
-        StatusCode::NOT_MODIFIED.into_response()
-    } else {
-        let mut response = body.into_response();
-        response.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-        response
-    };
-    let response_headers = response.headers_mut();
-    response_headers.insert(
-        header::ETAG,
-        HeaderValue::from_str(&etag).map_err(|e| AppError::Internal(e.into()))?,
-    );
-    // The browser may keep the catalog but must revalidate it on each use;
-    // `private` because the endpoint needs a login.
-    response_headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, no-cache"),
-    );
-    Ok(response)
-}
-
-/// Whether `If-None-Match` lists `etag` (weak comparison, as RFC 9110 asks for
-/// `If-None-Match`) or is `*`.
-fn if_none_match_hits(headers: &HeaderMap, etag: &str) -> bool {
-    headers
-        .get_all(header::IF_NONE_MATCH)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .map(str::trim)
-        .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag)
+    Ok(Json(CatalogResponse { data }))
 }
 
 async fn get_tag_icon(

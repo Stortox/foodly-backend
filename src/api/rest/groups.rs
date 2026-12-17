@@ -1,6 +1,8 @@
-//! Groups (decision F1 a): a group is a list of people for sharing quickly.
+//! Groups: a list of people a recipe can be shared with (Foodly-FE #598).
 //! Owner and members see it; only the owner changes or deletes it, a member
-//! can only leave. Others get 404, so group ids don't leak.
+//! can only leave. Others get 404 here, so these routes don't confirm group
+//! ids; a recipe's `editorGroups`/`viewerGroups` show its shares' ids to
+//! everyone with access to the recipe.
 use std::collections::{HashMap, HashSet};
 
 use axum::{
@@ -66,7 +68,7 @@ pub(crate) async fn normalize_user_ids(
     Ok(ids)
 }
 
-fn normalize_name(name: &str) -> Result<String, AppError> {
+pub(crate) fn normalize_name(name: &str) -> Result<String, AppError> {
     let name = name.trim();
     let len = name.chars().count();
     if len == 0 || len > MAX_GROUP_NAME_CHARS {
@@ -115,7 +117,7 @@ async fn owned_group(conn: &mut AsyncPgConnection, g_id: i64, u_id: i64) -> Resu
     Ok(())
 }
 
-async fn members_of(
+pub(crate) async fn members_of(
     conn: &mut AsyncPgConnection,
     g_ids: &[i64],
 ) -> Result<HashMap<i64, Vec<i64>>, AppError> {
@@ -153,14 +155,20 @@ async fn fetch_group(
     })
 }
 
-async fn replace_members(
+/// Sets the member list. Members who stay keep their row and so their
+/// `added_at`, which dates their access through the group's recipe shares.
+pub(crate) async fn replace_members(
     conn: &mut AsyncPgConnection,
     g_id: i64,
     members: &[i64],
 ) -> Result<(), AppError> {
-    diesel::delete(group_members::table.filter(group_members::group_id.eq(g_id)))
-        .execute(conn)
-        .await?;
+    diesel::delete(
+        group_members::table
+            .filter(group_members::group_id.eq(g_id))
+            .filter(diesel::dsl::not(group_members::user_id.eq_any(members))),
+    )
+    .execute(conn)
+    .await?;
     let rows: Vec<_> = members
         .iter()
         .map(|m| {
@@ -172,6 +180,7 @@ async fn replace_members(
         .collect();
     diesel::insert_into(group_members::table)
         .values(&rows)
+        .on_conflict_do_nothing()
         .execute(conn)
         .await?;
     Ok(())
@@ -301,8 +310,8 @@ async fn delete_group(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// A member removes themselves. Recipe access stays: a group grants none by
-/// itself, shares made through it are individual editor/viewer entries.
+/// A member removes themselves and with that loses the access the group's
+/// recipe shares gave them; direct shares stay.
 async fn leave_group(
     State(state): State<AppState>,
     Extension(u_id): Extension<i64>,
@@ -316,9 +325,8 @@ async fn leave_group(
                 "The owner cannot leave the group, only delete it".into(),
             ));
         }
-        // Wait for a running owner update: `replace_members` deletes and
-        // re-inserts every member row, and a DELETE started before its commit
-        // would miss the re-inserted row and report 404 to a member.
+        // Wait for a running owner update, so the outcome (204 or 404)
+        // reflects the member list after it.
         groups::table
             .filter(groups::id.eq(g_id))
             .select(groups::id)

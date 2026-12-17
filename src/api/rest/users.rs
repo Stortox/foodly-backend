@@ -12,7 +12,7 @@ use crate::{
     AppState, RateLimitMode,
     error::AppError,
     models::user::{
-        ProfilePictureResponse, User, UserBulkQuery, UserPutPayload, UserSearchItem,
+        Me, ProfilePictureResponse, User, UserBulkQuery, UserPutPayload, UserSearchItem,
         UserSearchQuery, UserSearchResponse, UserUpdatePayload,
     },
     services::storage,
@@ -41,13 +41,23 @@ pub fn router_with_rate_limit(mode: RateLimitMode) -> Router<AppState> {
         mode,
     );
     Router::new()
-        .route("/me", get(get_me))
+        .route(
+            "/me",
+            get(get_me).layer(axum::middleware::from_fn(
+                crate::api::rest::etag::conditional_get,
+            )),
+        )
         .merge(with_profile_update_rate_limit(
             Router::new().route("/me", axum::routing::patch(patch_me).put(put_me)),
             mode,
         ))
         .merge(profile_picture)
-        .route("/me/units", get(my_units))
+        .route(
+            "/me/units",
+            get(my_units).layer(axum::middleware::from_fn(
+                crate::api::rest::etag::conditional_get,
+            )),
+        )
         .route("/", get(bulk_get_users))
         .route("/search", get(search_users))
 }
@@ -79,7 +89,8 @@ fn with_profile_update_rate_limit(
 async fn get_me(
     State(state): State<AppState>,
     Extension(user_id): Extension<i64>,
-) -> Result<Json<User>, AppError> {
+    Extension(is_admin): Extension<crate::IsAdmin>,
+) -> Result<Json<Me>, AppError> {
     let mut conn = state.pool.get().await?;
 
     let user = users::table
@@ -90,11 +101,14 @@ async fn get_me(
         .optional()?
         .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
 
-    Ok(Json(User {
-        id: user.0,
-        name: user.1,
-        email: user.2,
-        profile_picture: user.3,
+    Ok(Json(Me {
+        user: User {
+            id: user.0,
+            name: user.1,
+            email: user.2,
+            profile_picture: user.3,
+        },
+        is_admin: is_admin.0,
     }))
 }
 
@@ -178,6 +192,7 @@ async fn update_profile(
     let new_email = email.unwrap_or(current_email);
 
     if email_changes {
+        crate::services::admin::check_not_reserved(&state.admin_emails, &new_email)?;
         let password = update.current_password.ok_or_else(|| {
             AppError::ForbiddenWithCode(
                 "PASSWORD_REQUIRED",
