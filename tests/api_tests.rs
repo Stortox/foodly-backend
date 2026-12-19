@@ -13041,7 +13041,7 @@ mod tag_tokens {
         let app = app(state.clone());
         let (token, _) = register_test_user(&app, "A", "a@example.com", "password123").await;
         let mut ids = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..3 {
             let (status, json) = send_json(
                 &app,
                 "POST",
@@ -13053,7 +13053,7 @@ mod tag_tokens {
             assert_eq!(status, StatusCode::OK, "{json}");
             ids.push(json["id"].as_i64().unwrap());
         }
-        let [old, clean] = ids[..] else {
+        let [old, clean, child] = ids[..] else {
             unreachable!()
         };
         exec_sql(
@@ -13061,11 +13061,17 @@ mod tag_tokens {
             &format!(
                 "INSERT INTO tags (id) VALUES ('Eigene kreation'), ('Wip'); \
                  UPDATE recipes SET name = 'Kuchen {{Eigene Kreation}}', \
-                     notes = ARRAY['Siehe {{!WIP}}', 'ohne', '{{Gibtsnicht}}'] WHERE id = {old}; \
+                     notes = ARRAY['Siehe {{!WIP}}', 'ohne', '{{Gibtsnicht}}'], \
+                     time_display = '{{wip}} 1 h', size_text = '{{WIP}}', \
+                     size_note = '1 {{eigene kreation}}' WHERE id = {old}; \
+                 UPDATE sections SET name = 'Teig {{wip}}' WHERE recipe_id = {old}; \
                  UPDATE steps SET text = 'Backen {{eigene  kreation}} und {{wip}}' \
                      WHERE section_id IN (SELECT id FROM sections WHERE recipe_id = {old}); \
-                 UPDATE recipe_ingredients SET text = 'Mehl {{WIP}}', unit = '{{!eigene kreation}}' \
+                 UPDATE recipe_ingredients SET text = 'Mehl {{WIP}}', unit = '{{!eigene kreation}}', \
+                     amount = '{{wip}}', amount_prefix = 'ca. {{WIP}}' \
                      WHERE section_id IN (SELECT id FROM sections WHERE recipe_id = {old}); \
+                 UPDATE steps SET text = 'Nur {{wip}}' \
+                     WHERE section_id IN (SELECT id FROM sections WHERE recipe_id = {child}); \
                  UPDATE recipes SET name = 'Schon richtig {{Wip}}', notes = ARRAY['{{x}}'] \
                      WHERE id = {clean};"
             ),
@@ -13086,6 +13092,7 @@ mod tag_tokens {
         )
         .await;
         let old_version = sync_version(&app, &token, old).await;
+        let child_version = sync_version(&app, &token, child).await;
         let clean_version = sync_version(&app, &token, clean).await;
         let old_updated_at = get_recipe_json(&app, &token, old).await["updatedAt"].clone();
 
@@ -13101,10 +13108,23 @@ mod tag_tokens {
             json["sections"][0]["steps"],
             serde_json::json!(["Backen {Eigene kreation} und {Wip}"])
         );
+        assert_eq!(json["time"], "{Wip} 1 h");
+        assert_eq!(json["sizeText"], "{Wip}");
+        assert_eq!(json["sizeNote"], "1 {Eigene kreation}");
+        assert_eq!(json["sections"][0]["name"], "Teig {Wip}");
         let line = &json["sections"][0]["ingredients"][0];
         assert_eq!(line["text"], "Mehl {Wip}");
         assert_eq!(line["unit"], "{!Eigene kreation}");
-        assert_eq!(line["amount"], "200");
+        assert_eq!(line["amount"], "{Wip}");
+        assert_eq!(line["amountPrefix"], "ca. {Wip}");
+        // Only a step changed: the statement trigger bumps the recipe.
+        let child_json = get_recipe_json(&app, &token, child).await;
+        assert_eq!(
+            child_json["sections"][0]["steps"],
+            serde_json::json!(["Nur {Wip}"])
+        );
+        let child_bumped = sync_version(&app, &token, child).await;
+        assert!(child_bumped > child_version);
         assert_eq!(json["updatedAt"], old_updated_at);
         assert_eq!(get_note(&app, &token, old).await, "Mit {Wip}");
         let bumped = sync_version(&app, &token, old).await;
@@ -13123,6 +13143,7 @@ mod tag_tokens {
         assert_eq!(sync_version(&app, &token, old).await, bumped);
         assert_eq!(sync_version(&app, &token, clean).await, clean_version);
         assert_eq!(get_recipe_json(&app, &token, old).await, json);
+        assert_eq!(sync_version(&app, &token, child).await, child_bumped);
     }
 
     /// Saves store tokens in the stored spelling, also for a tag the same save creates; the
@@ -13166,6 +13187,42 @@ mod tag_tokens {
             json["sections"][0]["steps"],
             serde_json::json!(["{Eigene kreation}, {!Neu tag} und {Gibtsnicht}"])
         );
+
+        // Every TagText field, through a copy with a body (same path as create).
+        let mut body = recipe_body("{neu tag}", &[]);
+        body["name"] = "{eigene kreation} Kuchen".into();
+        body["time"] = "{neu tag}".into();
+        body["sizeText"] = "{!neu tag}".into();
+        body["sizeNote"] = "1 {neu tag}".into();
+        body["notes"] = serde_json::json!(["{NEU TAG}", "{Gibtsnicht}"]);
+        body["sections"][0]["name"] = "{neu tag}".into();
+        body["sections"][0]["ingredients"][0]["text"] = "{neu tag}".into();
+        body["sections"][0]["ingredients"][0]["amount"] = "{neu tag}".into();
+        body["sections"][0]["ingredients"][0]["amountPrefix"] = "{neu tag}".into();
+        body["sections"][0]["ingredients"][0]["unit"] = "{neu tag}".into();
+        let (status, json) = send_json(
+            &app,
+            "POST",
+            &format!("/api/v1/recipes/{id}/copy"),
+            Some(&token),
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["name"], "{Eigene kreation} Kuchen");
+        assert_eq!(json["time"], "{Neu tag}");
+        assert_eq!(json["sizeText"], "{!Neu tag}");
+        assert_eq!(json["sizeNote"], "1 {Neu tag}");
+        assert_eq!(
+            json["notes"],
+            serde_json::json!(["{Neu tag}", "{Gibtsnicht}"])
+        );
+        let section = &json["sections"][0];
+        assert_eq!(section["name"], "{Neu tag}");
+        assert_eq!(section["steps"], serde_json::json!(["{Neu tag}"]));
+        for field in ["text", "amount", "amountPrefix", "unit"] {
+            assert_eq!(section["ingredients"][0][field], "{Neu tag}", "{field}");
+        }
 
         let (status, json) = send_json(
             &app,
