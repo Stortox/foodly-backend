@@ -12975,3 +12975,208 @@ mod shopping {
         .unwrap();
     }
 }
+
+/// Foodly-FE #762: tag tokens (`{Tag}`, `{!Tag}`) in recipe texts follow the stored tag ids, once
+/// for existing texts (030) and on every save.
+mod tag_tokens {
+    use super::*;
+
+    async fn sync_version(app: &axum::Router, token: &str, id: i64) -> i64 {
+        let (_, json) =
+            send_json(app, "GET", "/api/v1/recipes/sync-state", Some(token), None).await;
+        json["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap()["syncVersion"]
+            .as_i64()
+            .unwrap()
+    }
+
+    async fn rerun_030(state: &AppState) {
+        exec_sql(
+            state,
+            "DELETE FROM data_migrations WHERE name = '030_tag_tokens'",
+        )
+        .await;
+        foodly_backend::db::run_migrations(&state.pool)
+            .await
+            .unwrap();
+    }
+
+    fn recipe_body(step: &str, tags: &[&str]) -> Value {
+        serde_json::json!({
+            "name": "R", "tags": tags, "source": null, "time": null,
+            "workMinutes": null, "overallMinutes": null, "sizeNumber": null,
+            "sizeText": null, "notes": [], "mainImage": null, "images": [],
+            "sections": [{
+                "name": null,
+                "ingredients": [{"ingredient": null, "text": "Mehl", "amount": "200",
+                                 "amountPrefix": null, "unit": "g"}],
+                "steps": [step]
+            }]
+        })
+    }
+
+    async fn get_note(app: &axum::Router, token: &str, id: i64) -> Value {
+        send_json(
+            app,
+            "GET",
+            &format!("/api/v1/recipes/{id}/notes/me"),
+            Some(token),
+            None,
+        )
+        .await
+        .1["text"]
+            .clone()
+    }
+
+    /// 030 on texts written before it: old spellings in title, step, ingredient, `notes[]` and
+    /// the personal note become the stored ids, the recipe's sync version moves (`updatedAt`
+    /// does not), an untouched recipe keeps its version, and a second run changes nothing.
+    #[tokio::test]
+    async fn migration_030_rewrites_existing_tokens() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (token, _) = register_test_user(&app, "A", "a@example.com", "password123").await;
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let (status, json) = send_json(
+                &app,
+                "POST",
+                "/api/v1/recipes",
+                Some(&token),
+                Some(recipe_body("Rühren", &[])),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            ids.push(json["id"].as_i64().unwrap());
+        }
+        let [old, clean] = ids[..] else {
+            unreachable!()
+        };
+        exec_sql(
+            &state,
+            &format!(
+                "INSERT INTO tags (id) VALUES ('Eigene kreation'), ('Wip'); \
+                 UPDATE recipes SET name = 'Kuchen {{Eigene Kreation}}', \
+                     notes = ARRAY['Siehe {{!WIP}}', 'ohne', '{{Gibtsnicht}}'] WHERE id = {old}; \
+                 UPDATE steps SET text = 'Backen {{eigene  kreation}} und {{wip}}' \
+                     WHERE section_id IN (SELECT id FROM sections WHERE recipe_id = {old}); \
+                 UPDATE recipe_ingredients SET text = 'Mehl {{WIP}}', unit = '{{!eigene kreation}}' \
+                     WHERE section_id IN (SELECT id FROM sections WHERE recipe_id = {old}); \
+                 UPDATE recipes SET name = 'Schon richtig {{Wip}}', notes = ARRAY['{{x}}'] \
+                     WHERE id = {clean};"
+            ),
+        )
+        .await;
+        let (status, _) = send_json(
+            &app,
+            "PUT",
+            &format!("/api/v1/recipes/{old}/notes/me"),
+            Some(&token),
+            Some(serde_json::json!({"text": "Notiz"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        exec_sql(
+            &state,
+            &format!("UPDATE recipe_notes SET text = 'Mit {{wip}}' WHERE recipe_id = {old}"),
+        )
+        .await;
+        let old_version = sync_version(&app, &token, old).await;
+        let clean_version = sync_version(&app, &token, clean).await;
+        let old_updated_at = get_recipe_json(&app, &token, old).await["updatedAt"].clone();
+
+        rerun_030(&state).await;
+
+        let json = get_recipe_json(&app, &token, old).await;
+        assert_eq!(json["name"], "Kuchen {Eigene kreation}");
+        assert_eq!(
+            json["notes"],
+            serde_json::json!(["Siehe {!Wip}", "ohne", "{Gibtsnicht}"])
+        );
+        assert_eq!(
+            json["sections"][0]["steps"],
+            serde_json::json!(["Backen {Eigene kreation} und {Wip}"])
+        );
+        let line = &json["sections"][0]["ingredients"][0];
+        assert_eq!(line["text"], "Mehl {Wip}");
+        assert_eq!(line["unit"], "{!Eigene kreation}");
+        assert_eq!(line["amount"], "200");
+        assert_eq!(json["updatedAt"], old_updated_at);
+        assert_eq!(get_note(&app, &token, old).await, "Mit {Wip}");
+        let bumped = sync_version(&app, &token, old).await;
+        assert!(bumped > old_version);
+        assert_eq!(sync_version(&app, &token, clean).await, clean_version);
+        assert_eq!(
+            get_recipe_json(&app, &token, clean).await["name"],
+            "Schon richtig {Wip}"
+        );
+
+        // The claim holds on a normal start, and a forced rerun finds nothing left to change.
+        foodly_backend::db::run_migrations(&state.pool)
+            .await
+            .unwrap();
+        rerun_030(&state).await;
+        assert_eq!(sync_version(&app, &token, old).await, bumped);
+        assert_eq!(sync_version(&app, &token, clean).await, clean_version);
+        assert_eq!(get_recipe_json(&app, &token, old).await, json);
+    }
+
+    /// Saves store tokens in the stored spelling, also for a tag the same save creates; the
+    /// personal note too.
+    #[tokio::test]
+    async fn saves_rewrite_tokens() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (token, _) = register_test_user(&app, "A", "a@example.com", "password123").await;
+        exec_sql(&state, "INSERT INTO tags (id) VALUES ('Eigene kreation')").await;
+
+        let (status, json) = send_json(
+            &app,
+            "POST",
+            "/api/v1/recipes",
+            Some(&token),
+            Some(recipe_body("{EIGENE kreation}", &[])),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(
+            json["sections"][0]["steps"],
+            serde_json::json!(["{Eigene kreation}"])
+        );
+        let id = json["id"].as_i64().unwrap();
+
+        let (status, json) = send_json(
+            &app,
+            "PUT",
+            &format!("/api/v1/recipes/{id}"),
+            Some(&token),
+            Some(recipe_body(
+                "{eigene kreation}, {!NEU  tag} und {Gibtsnicht}",
+                &["neu TAG"],
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["tags"], serde_json::json!(["Neu tag"]));
+        assert_eq!(
+            json["sections"][0]["steps"],
+            serde_json::json!(["{Eigene kreation}, {!Neu tag} und {Gibtsnicht}"])
+        );
+
+        let (status, json) = send_json(
+            &app,
+            "PUT",
+            &format!("/api/v1/recipes/{id}/notes/me"),
+            Some(&token),
+            Some(serde_json::json!({"text": "Wie {eigene KREATION}"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["text"], "Wie {Eigene kreation}");
+        assert_eq!(get_note(&app, &token, id).await, "Wie {Eigene kreation}");
+    }
+}
