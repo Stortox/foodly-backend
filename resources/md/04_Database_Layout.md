@@ -1010,7 +1010,8 @@ src/db/migrations/
 ├── 028_shopping_lists.sql        -- shopping_lists, items, sources + version triggers
 ├── 029_canonical_tags.sql        -- recipe_tags FK ON UPDATE CASCADE; tag renaming as a one-off in Rust (#714)
 ├── 031_tag_variants.sql          -- tags.name, tags.icon + CHECK, trigger deriving them from the id (#763; 030 is Rust only)
-└── 032_tag_aliases.sql           -- tag_aliases; legacy tags to variants and token rewrite as a one-off in Rust (#764)
+├── 032_tag_aliases.sql           -- tag_aliases; legacy tags to variants and token rewrite as a one-off in Rust (#764)
+└── 033_share_invites.sql         -- share_invites, share_invite_uses (#868)
 ```
 
 CHECK constraints that may change later (e.g. the ingredient category list in 014) are dropped and re-added on every
