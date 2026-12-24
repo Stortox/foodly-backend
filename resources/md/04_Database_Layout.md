@@ -674,10 +674,17 @@ CREATE INDEX idx_recipe_public_links_recipe ON recipe_public_links(recipe_id);
 
 ---
 
+### `category_public_links`
+
+Public read-only links to a category (Foodly-FE #872, migration 035): like `recipe_public_links`, with `category_id`
+(`REFERENCES user_categories(id) ON DELETE CASCADE`) instead of `recipe_id`.
+
+---
+
 ### `share_invites`
 
 Invite links (Foodly-FE #868, migration 033): accepting one gives `role`. Token, `created_by`, expiry and revocation as
-in `recipe_public_links`. Exactly one of `recipe_id` and `category_id` is set; categories follow with Foodly-FE #872.
+in `recipe_public_links`. Exactly one of `recipe_id` and `category_id` is set (categories: Foodly-FE #872).
 
 ```sql
 CREATE TABLE share_invites (
@@ -1087,7 +1094,8 @@ src/db/migrations/
 ├── 031_tag_variants.sql          -- tags.name, tags.icon + CHECK, trigger deriving them from the id (#763; 030 is Rust only)
 ├── 032_tag_aliases.sql           -- tag_aliases; legacy tags to variants and token rewrite as a one-off in Rust (#764)
 ├── 033_share_invites.sql         -- share_invites, share_invite_uses (#868)
-└── 034_shared_categories.sql     -- user_category_members/_groups/_positions, user_category_recipes.added_by/added_at, recipe_access with categories (#870)
+├── 034_shared_categories.sql     -- user_category_members/_groups/_positions, user_category_recipes.added_by/added_at, recipe_access with categories (#870)
+└── 035_category_public_links.sql -- category_public_links (#872)
 ```
 
 CHECK constraints that may change later (e.g. the ingredient category list in 014) are dropped and re-added on every
