@@ -1,8 +1,8 @@
 -- Categories per shopping list (Foodly-FE #856): the list's own order and, per ingredient, a category other than
 -- the default one. Existing lists have neither and look as before.
 
--- NULL = catalog order, also when that order is chosen explicitly. Kept as written; reads drop unknown categories and append missing ones, so a changed
--- catalog list needs no data migration.
+-- NULL = catalog order, also when that order is chosen explicitly. Kept as written; reads drop unknown categories and
+-- append missing ones, so a changed catalog list needs no data migration.
 ALTER TABLE shopping_lists ADD COLUMN IF NOT EXISTS category_order TEXT[];
 
 -- The category a list remembers for an ingredient, also while no item of it is on the list. Free text is keyed by
