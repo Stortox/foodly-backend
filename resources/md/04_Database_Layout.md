@@ -237,7 +237,8 @@ CREATE INDEX idx_images_owner_id ON images(owner_id);
 The server deletes every other image that was neither uploaded nor released within the grace period
 (`IMAGE_ORPHAN_GRACE_HOURS`, default 24) — once at start, then hourly (`src/services/image_cleanup.rs`).
 That covers editor uploads that were never saved (discarded edits, discarded copies, dropped offline
-conflicts), images removed from a recipe and images of deleted recipes. Each image goes in its own
+conflicts), images removed from a recipe and images of deleted recipes, unless a copy (`POST /recipes/:id/copy`,
+`POST /recipes/from-public-link`) still references them. Each image goes in its own
 transaction (row, and with it `image_uploaders` by cascade); the file is removed after the commit, under
 the hash lock and only if no `images` row, profile picture or tag icon (`tags.svg`) uses the hash.
 `uploaded_at` is refreshed by every upload of the bytes (re-uploading known bytes included). Triggers append
@@ -1028,6 +1029,7 @@ src/db/migrations/
 ├── 029_canonical_tags.sql        -- recipe_tags FK ON UPDATE CASCADE; tag renaming as a one-off in Rust (#714)
 ├── 031_tag_variants.sql          -- tags.name, tags.icon + CHECK, trigger deriving them from the id (#763; 030 is Rust only)
 ├── 032_tag_aliases.sql           -- tag_aliases; legacy tags to variants and token rewrite as a one-off in Rust (#764)
+├── 033_share_invites.sql         -- share_invites, share_invite_uses (#868)
 └── 034_shopping_list_categories.sql -- shopping_lists.category_order, shopping_list_item_categories + trigger on ingredients.category (#856)
 ```
 
