@@ -700,6 +700,18 @@ async fn add_items(
 
     let mut conn = state.pool.get().await?;
     conn.transaction::<_, AppError, _>(async move |conn| {
+        // The entries before the list and by id, as deleting plan entries does (`delete_entries`).
+        diesel::sql_query(
+            "SELECT id FROM meal_plan_entries WHERE id = ANY($1) ORDER BY id FOR KEY SHARE",
+        )
+        .bind::<Array<BigInt>, _>(
+            items
+                .iter()
+                .filter_map(|i| i.meal_plan_entry_id)
+                .collect::<Vec<_>>(),
+        )
+        .execute(conn)
+        .await?;
         // The row lock makes concurrent batches on this list wait for each other.
         accessible_list(conn, u_id, id, true).await?;
         for item in &items {
