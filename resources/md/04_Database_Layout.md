@@ -237,7 +237,8 @@ CREATE INDEX idx_images_owner_id ON images(owner_id);
 The server deletes every other image that was neither uploaded nor released within the grace period
 (`IMAGE_ORPHAN_GRACE_HOURS`, default 24) — once at start, then hourly (`src/services/image_cleanup.rs`).
 That covers editor uploads that were never saved (discarded edits, discarded copies, dropped offline
-conflicts), images removed from a recipe and images of deleted recipes. Each image goes in its own
+conflicts), images removed from a recipe and images of deleted recipes, unless a copy (`POST /recipes/:id/copy`,
+`POST /recipes/from-public-link`) still references them. Each image goes in its own
 transaction (row, and with it `image_uploaders` by cascade); the file is removed after the commit, under
 the hash lock and only if no `images` row, profile picture or tag icon (`tags.svg`) uses the hash.
 `uploaded_at` is refreshed by every upload of the bytes (re-uploading known bytes included). Triggers append
@@ -319,7 +320,7 @@ CREATE INDEX idx_recipes_main_image ON recipes(main_image_id);  -- 017, orphan c
 >   at every start change nothing.
 >
 > Not wired up on purpose: per-user tables outside the detail (`recipe_notes`, `recipe_comments`,
-> `user_category_recipes`, `recipe_public_links`) and `group_members` (it changes `myRole`/`myAccessSince` only,
+> `user_category_recipes`, `recipe_public_links`, `share_invites`) and `group_members` (it changes `myRole`/`myAccessSince` only,
 > which `GET /recipes/sync-state` reports per user). A table that later becomes part of the detail needs triggers too.
 
 ---
@@ -619,6 +620,50 @@ CREATE INDEX idx_recipe_public_links_recipe ON recipe_public_links(recipe_id);
 
 ---
 
+### `share_invites`
+
+Invite links (Foodly-FE #868, migration 033): accepting one gives `role`. Token, `created_by`, expiry and revocation as
+in `recipe_public_links`. Exactly one of `recipe_id` and `category_id` is set; categories follow with Foodly-FE #872.
+
+```sql
+CREATE TABLE share_invites (
+    id          BIGSERIAL   PRIMARY KEY,
+    recipe_id   BIGINT      REFERENCES recipes(id)         ON DELETE CASCADE,
+    category_id BIGINT      REFERENCES user_categories(id) ON DELETE CASCADE,
+    role        TEXT        NOT NULL CHECK (role IN ('editor', 'viewer')),
+    token       TEXT        NOT NULL UNIQUE,
+    created_by  BIGINT      REFERENCES users(id) ON DELETE SET NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at  TIMESTAMPTZ,
+    revoked_at  TIMESTAMPTZ,
+    max_uses    INT         CHECK (max_uses BETWEEN 1 AND 100),
+
+    CHECK (num_nonnulls(recipe_id, category_id) = 1)
+);
+
+CREATE INDEX idx_share_invites_recipe   ON share_invites(recipe_id);
+CREATE INDEX idx_share_invites_category ON share_invites(category_id);
+```
+
+### `share_invite_uses`
+
+Who redeemed an invite; `uses` is the number of rows. A row stays when the person leaves or is removed, so the same link
+does not let them back in. It goes with the account, which frees one use of a limited invite.
+
+```sql
+CREATE TABLE share_invite_uses (
+    invite_id   BIGINT      NOT NULL REFERENCES share_invites(id) ON DELETE CASCADE,
+    user_id     BIGINT      NOT NULL REFERENCES users(id)         ON DELETE CASCADE,
+    accepted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+    PRIMARY KEY (invite_id, user_id)
+);
+
+CREATE INDEX idx_share_invite_uses_user ON share_invite_uses(user_id);
+```
+
+---
+
 ### `meal_plan_entries`
 
 The planner (Foodly-FE #658, migration 027). `date` is the user's calendar day, hence `DATE` without time zone.
@@ -653,12 +698,17 @@ CREATE INDEX idx_meal_plan_entries_recipe     ON meal_plan_entries(recipe_id);  
 
 ---
 
-### `shopping_lists`, `shopping_list_items`, `shopping_list_item_sources`
+### `shopping_lists`, `shopping_list_items`, `shopping_list_item_sources`, `shopping_list_item_categories`
 
 Shopping lists (Foodly-FE #659, migration 028). `version` is the list's ETag; statement triggers on items and sources
-(one bump per list and statement), a row trigger on the list (name) and one on `recipes.name` keep it current, so
+(one bump per list and statement), a row trigger on the list (name, category order) and one on `recipes.name` keep it current, so
 cascades from outside count too. `amount` is read as `float8` like `recipes.size_number`. The item category check
-repeats the list of `ingredients_category_check` (014) and is re-added on every start like it.
+repeats the list of `ingredients_category_check` (014) and is re-added on every start like it; so do the one of
+`shopping_list_item_categories` (034) and `CATEGORIES` in `src/models/shopping.rs`, a test compares all four.
+
+Migration 034 (Foodly-FE #856) adds the list's category order and the categories it remembers per ingredient. The
+latter outlive the items; free text is keyed by its name lower-cased in Rust, independent of the database's locale. A
+trigger on `ingredients.category` bumps the lists with that ingredient (their `defaultCategory` changes).
 
 ```sql
 CREATE TABLE shopping_lists (
@@ -670,6 +720,7 @@ CREATE TABLE shopping_lists (
     created_by  BIGINT REFERENCES users(id) ON DELETE SET NULL,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    category_order TEXT[],                                         -- NULL = catalog order; completed on read
     CHECK (num_nonnulls(user_id, group_id) = 1)
 );
 
@@ -695,6 +746,16 @@ CREATE TABLE shopping_list_item_sources (
     recipe_id           BIGINT NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
     meal_plan_entry_id  BIGINT REFERENCES meal_plan_entries(id) ON DELETE SET NULL,
     UNIQUE (item_id, recipe_id, meal_plan_entry_id)   -- NULLs distinct: deleting a plan entry never fails
+);
+
+CREATE TABLE shopping_list_item_categories (          -- only categories other than the default
+    id             BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    list_id        BIGINT NOT NULL REFERENCES shopping_lists(id) ON DELETE CASCADE,
+    ingredient_id  BIGINT REFERENCES ingredients(id) ON DELETE CASCADE,
+    name_key       TEXT,                              -- free text, lower-cased
+    category       TEXT   NOT NULL,                   -- catalog category list (014)
+    CHECK (num_nonnulls(ingredient_id, name_key) = 1),
+    UNIQUE NULLS NOT DISTINCT (list_id, ingredient_id, name_key)
 );
 ```
 
@@ -864,6 +925,7 @@ erDiagram
     users |o--o{ shopping_lists : "personal list"
     groups |o--o{ shopping_lists : "group list"
     shopping_lists ||--o{ shopping_list_items : "contains"
+    shopping_lists ||--o{ shopping_list_item_categories : "remembers"
     shopping_list_items }o--o{ recipes : "for (shopping_list_item_sources)"
 
     recipes ||--o{ sections : "contains"
@@ -966,7 +1028,9 @@ src/db/migrations/
 ├── 028_shopping_lists.sql        -- shopping_lists, items, sources + version triggers
 ├── 029_canonical_tags.sql        -- recipe_tags FK ON UPDATE CASCADE; tag renaming as a one-off in Rust (#714)
 ├── 031_tag_variants.sql          -- tags.name, tags.icon + CHECK, trigger deriving them from the id (#763; 030 is Rust only)
-└── 032_tag_aliases.sql           -- tag_aliases; legacy tags to variants and token rewrite as a one-off in Rust (#764)
+├── 032_tag_aliases.sql           -- tag_aliases; legacy tags to variants and token rewrite as a one-off in Rust (#764)
+├── 033_share_invites.sql         -- share_invites, share_invite_uses (#868)
+└── 034_shopping_list_categories.sql -- shopping_lists.category_order, shopping_list_item_categories + trigger on ingredients.category (#856)
 ```
 
 CHECK constraints that may change later (e.g. the ingredient category list in 014) are dropped and re-added on every

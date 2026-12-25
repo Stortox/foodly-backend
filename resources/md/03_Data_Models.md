@@ -309,7 +309,8 @@ user, or to every current person of the group. The entry goes with its group, it
 
 A personal or group shopping list (Foodly-FE #659): `id`, `groupId` (`null` = personal), `name` (1–60 characters),
 `version` (grows with every change of the list, its items or sources; the `ETag` of `GET /shopping-lists/:id`),
-`createdBy`, `updatedAt`, `items`. The overview adds `openCount`/`totalCount` instead of the items.
+`createdBy`, `updatedAt`, `categoryOrder` (all 18 categories, own or catalog order, #856), `items`. The overview adds
+`openCount`/`totalCount` instead of the items and has no `categoryOrder`.
 
 ### ShoppingItem
 
@@ -319,7 +320,8 @@ A personal or group shopping list (Foodly-FE #659): `id`, `groupId` (`null` = pe
 | `position`     | `int`                 | Order in the list; ties by `id`.                                      |
 | `name`         | `string`              | Display name, also stored for catalog ingredients (1–200 characters). |
 | `ingredientId` | `IngredientId \| null` | Catalog ingredient; the key for merging.                             |
-| `category`     | `string`              | The ingredient's catalog category, else `sonstiges`.                  |
+| `category`     | `string`              | The list's choice for the ingredient, else the default when it was added. |
+| `defaultCategory` | `string`           | The ingredient's catalog category, else `sonstiges`.                  |
 | `amount`       | `number \| null`      | Up to three decimals, already scaled by the FE.                       |
 | `unit`         | `string \| null`      | Merged amounts of mass/volume are in `g`/`ml`.                        |
 | `note`         | `string \| null`      |                                                                       |
@@ -345,6 +347,32 @@ A public read-only link to a recipe (Foodly-FE #515). Belongs to the recipe, not
 
 Stored in `recipe_public_links` with `revoked_at`; only active links (not revoked, not expired) are returned.
 
+### Invite
+
+An invite link to a recipe (Foodly-FE #868): accepting it gives `role`. Belongs to the recipe, not to its creator.
+
+| Field       | Type                   | Description                                                        |
+|-------------|------------------------|--------------------------------------------------------------------|
+| `id`        | `number`               | Invite id (for revoking).                                          |
+| `token`     | `string`               | As for `PublicLink`.                                               |
+| `role`      | `"editor" \| "viewer"` | The role accepting it gives.                                       |
+| `createdAt` | `string`               | RFC 3339.                                                          |
+| `createdBy` | `UserId \| null`       | Who created it; `null` once that account no longer exists.         |
+| `expiresAt` | `string \| null`       | RFC 3339; `null` = never expires.                                  |
+| `maxUses`   | `number \| null`       | 1 to 100 people; `null` = no limit.                                |
+| `uses`      | `number`               | People who got their role through it.                              |
+
+Stored in `share_invites` (with `revoked_at`) and `share_invite_uses`; only active invites are returned.
+
+### InvitePreview (Response-only)
+
+What `GET /public/invites/:token` returns: `kind` (`"recipe"`), `title`, `image` (`ImageRef | null`), `recipeCount`
+(`null` for a recipe), `role`, `inviter: { displayName }`, `expiresAt`.
+
+### AcceptedInvite (Response-only)
+
+What `POST /invites/:token/accept` returns: `kind`, `id` (of the recipe), `role` (effective role afterwards), `changed`.
+
 ### RecipeSyncState (Response-only)
 
 One entry of `GET /recipes/sync-state` (Foodly-FE #624): `{ id, syncVersion, myRole, myAccessSince }` for every
@@ -357,6 +385,9 @@ What `GET /public/recipes/:token` returns: the recipe content (`name`, `tags`, `
 `overallMinutes`, `sizeNumber`, `sizeText`, `sizeNote`, `notes`, `mainImage`, `images`, `sections`, `nutrition`, `updatedAt`) plus
 `author: { displayName }`. No recipe id, no user ids, no shares, ratings, comments or personal notes.
 
+`POST /recipes/from-public-link` (`{ recipeToken }`) saves exactly this content as a `Recipe` of the caller. The copy keeps
+no reference to the original.
+
 ## Permissions Matrix
 
 | Action                 | Owner | Editor | Viewer | Other |
@@ -366,6 +397,7 @@ What `GET /public/recipes/:token` returns: the recipe content (`name`, `tags`, `
 | Delete recipe          | ✅     | ❌      | ❌      | ❌     |
 | Manage editors/viewers | ✅     | ✅      | add viewers only | ❌     |
 | Manage public links    | ✅     | ✅      | ❌      | ❌     |
+| Manage invite links    | ✅     | ✅      | ❌      | ❌     |
 | Rate recipe            | ✅     | ✅      | ✅      | ❌     |
 | Copy recipe            | ✅     | ✅      | ✅      | ❌     |
 | Own private note       | ✅     | ✅      | ✅      | ❌     |

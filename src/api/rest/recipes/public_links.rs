@@ -5,6 +5,7 @@
 //! also through a group) list, create and revoke them; viewers get 403.
 //! Links belong to the recipe, not to their creator.
 //! `GET /public/recipes/{token}` (no auth): the current recipe content.
+//! `POST /recipes/from-public-link`: that content as a recipe of the caller.
 use std::sync::Arc;
 
 use axum::{
@@ -17,14 +18,17 @@ use axum::{
 use chrono::{DateTime, Utc};
 use diesel::prelude::*;
 use diesel::result::OptionalExtension;
-use diesel_async::{AsyncConnection, RunQueryDsl};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use rand::rngs::SysRng;
 use rand::{RngExt, TryRng, rng};
 use tower_governor::GovernorLayer;
 use tower_governor::governor::GovernorConfigBuilder;
 
-use super::{PaginatedResponse, helpers};
-use crate::models::public_link::{CreatePublicLink, PublicAuthor, PublicLink, PublicRecipe};
+use super::{PaginatedResponse, helpers, share_invites};
+use crate::models::public_link::{
+    CopyFromPublicLink, CreatePublicLink, PublicAuthor, PublicLink, PublicRecipe,
+};
+use crate::models::recipe::Recipe;
 use crate::schema::{recipe_public_links, recipes, users};
 use crate::{
     AppState, RateLimitMode, SecureClientIpKeyExtractor, error::AppError, governor_error_response,
@@ -56,7 +60,7 @@ fn to_link((id, token, created_at, created_by, expires_at): LinkRow) -> PublicLi
 }
 
 /// 32 random bytes, base64url without padding (43 characters).
-fn generate_token() -> String {
+pub(super) fn generate_token() -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut bytes = [0u8; 32];
     if SysRng.try_fill_bytes(&mut bytes).is_err() {
@@ -77,7 +81,9 @@ fn generate_token() -> String {
 
 /// `expiresAt`: absent or `null` = never; otherwise an RFC 3339 timestamp in
 /// the future, else 400.
-fn parse_expires_at(raw: Option<&serde_json::Value>) -> Result<Option<DateTime<Utc>>, AppError> {
+pub(super) fn parse_expires_at(
+    raw: Option<&serde_json::Value>,
+) -> Result<Option<DateTime<Utc>>, AppError> {
     let bad = |msg: String| AppError::Coded(StatusCode::BAD_REQUEST, "BAD_REQUEST", msg);
     let Some(raw) = raw.filter(|v| !v.is_null()) else {
         return Ok(None);
@@ -95,6 +101,21 @@ fn parse_expires_at(raw: Option<&serde_json::Value>) -> Result<Option<DateTime<U
         return Err(bad("expiresAt must be in the future".into()));
     }
     Ok(Some(ts))
+}
+
+/// 410 `LINK_GONE` for a revoked or expired link.
+pub(super) fn check_link_active(
+    expires_at: Option<DateTime<Utc>>,
+    revoked_at: Option<DateTime<Utc>>,
+) -> Result<(), AppError> {
+    if revoked_at.is_some() || expires_at.is_some_and(|t| t <= Utc::now()) {
+        return Err(AppError::Coded(
+            StatusCode::GONE,
+            "LINK_GONE",
+            "This link was revoked or has expired".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) async fn list_links(
@@ -223,34 +244,55 @@ pub(super) async fn revoke_link(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The recipe behind `token`: 404 for an unknown token (also after the recipe
+/// The recipe id behind `token`: 404 for an unknown token (also after the recipe
 /// was deleted, which deletes its links), 410 for a revoked or expired one.
-async fn get_public_recipe(
-    State(state): State<AppState>,
-    Path(token): Path<String>,
-) -> Result<Json<PublicRecipe>, AppError> {
-    let mut conn = state.pool.get().await?;
-
+async fn resolve_link(token: &str, conn: &mut AsyncPgConnection) -> Result<i64, AppError> {
     let (r_id, expires_at, revoked_at): (i64, Option<DateTime<Utc>>, Option<DateTime<Utc>>) =
         recipe_public_links::table
-            .filter(recipe_public_links::token.eq(&token))
+            .filter(recipe_public_links::token.eq(token))
             .select((
                 recipe_public_links::recipe_id,
                 recipe_public_links::expires_at,
                 recipe_public_links::revoked_at,
             ))
-            .first(&mut conn)
+            .first(conn)
             .await
             .optional()?
             .ok_or_else(|| AppError::NotFound("Public link not found".into()))?;
-    if revoked_at.is_some() || expires_at.is_some_and(|t| t <= Utc::now()) {
-        return Err(AppError::Coded(
-            StatusCode::GONE,
-            "LINK_GONE",
-            "This public link was revoked or has expired".into(),
-        ));
-    }
+    check_link_active(expires_at, revoked_at)?;
+    Ok(r_id)
+}
 
+async fn get_public_recipe(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Result<Json<PublicRecipe>, AppError> {
+    let mut conn = state.pool.get().await?;
+    let r_id = resolve_link(&token, &mut conn).await?;
+    Ok(Json(load_public_recipe(r_id, &mut conn).await?))
+}
+
+/// `POST /recipes/from-public-link`: saves the publicly shared recipe as the
+/// caller's own (Foodly-FE #869). The link stands in for read access; the
+/// caller gets no access to the original.
+pub(super) async fn copy_from_link(
+    State(state): State<AppState>,
+    Extension(u_id): Extension<i64>,
+    Json(payload): Json<CopyFromPublicLink>,
+) -> Result<Json<Recipe>, AppError> {
+    let mut conn = state.pool.get().await?;
+    let r_id = resolve_link(&payload.recipe_token, &mut conn).await?;
+    let original = load_public_recipe(r_id, &mut conn).await?;
+    drop(conn);
+    let copy = helpers::create_public_recipe_copy(original);
+    super::insert_recipe(state, u_id, copy, Some(r_id)).await
+}
+
+/// The recipe as the public view shows it. The caller has checked the link.
+async fn load_public_recipe(
+    r_id: i64,
+    conn: &mut AsyncPgConnection,
+) -> Result<PublicRecipe, AppError> {
     #[allow(clippy::type_complexity)]
     let (
         (
@@ -304,14 +346,14 @@ async fn get_public_recipe(
             ),
             users::name,
         ))
-        .first(&mut conn)
+        .first(conn)
         .await?;
 
-    let tags = helpers::fetch_tags(r_id, &mut conn).await?;
-    let (main_image, images) = helpers::fetch_images(r_id, main_image_id, &mut conn).await?;
-    let sections = helpers::fetch_sections(r_id, &mut conn).await?;
+    let tags = helpers::fetch_tags(r_id, conn).await?;
+    let (main_image, images) = helpers::fetch_images(r_id, main_image_id, conn).await?;
+    let sections = helpers::fetch_sections(r_id, conn).await?;
 
-    Ok(Json(PublicRecipe {
+    Ok(PublicRecipe {
         name,
         author: PublicAuthor {
             display_name: author,
@@ -330,7 +372,7 @@ async fn get_public_recipe(
         sections,
         nutrition: helpers::nutrition_from_json(nutrition),
         updated_at: updated_at.to_rfc3339(),
-    }))
+    })
 }
 
 /// Every public response (also errors and 429) must not be indexed or cached:
@@ -345,7 +387,9 @@ async fn public_headers(mut response: Response) -> Response {
 /// Routes under `/api/v1/public` (no auth), rate limited per client IP
 /// unless `mode` is `Disabled`.
 pub fn public_router(mode: RateLimitMode) -> Router<AppState> {
-    let router = Router::new().route("/recipes/{token}", get(get_public_recipe));
+    let router = Router::new()
+        .route("/recipes/{token}", get(get_public_recipe))
+        .route("/invites/{token}", get(share_invites::preview_invite));
     let router = if mode == RateLimitMode::Disabled {
         router
     } else {

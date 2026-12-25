@@ -5,7 +5,7 @@ a future phase for real-time live editing.
 
 All endpoints require a valid JWT in the `Authorization: Bearer <token>` header,
 except the public ones (`/health`, `/auth/register`, `/auth/login`, `/auth/refresh`,
-`GET /images/:hash` and `GET /public/recipes/:token`). Responses use standard HTTP status codes and a consistent
+`GET /images/:hash`, `GET /public/recipes/:token` and `GET /public/invites/:token`). Responses use standard HTTP status codes and a consistent
 JSON error envelope.
 
 Every authenticated request also checks the account in the database: a token of a deleted account gets `401`,
@@ -742,7 +742,7 @@ Create a new recipe. The authenticated user becomes the `owner`.
 
 > A recipe may only reference images the caller owns or has uploaded (re-uploading identical bytes
 > counts), plus — on `PUT` — images already attached to this recipe, so an editor keeps the owner's photos.
-> `POST /recipes/:id/copy` may reuse the source recipe's images (the copy keeps referencing them, so their owner
+> `POST /recipes/:id/copy` and `POST /recipes/from-public-link` may reuse the source recipe's images (the copy keeps referencing them, so their owner
 > cannot delete them while the copy exists). Anything else, including unknown ids, is
 > `422` with a message naming the field (`mainImage: …` / `images[2]: …`).
 
@@ -889,6 +889,27 @@ Create a personal copy of a recipe. The authenticated user becomes the owner of 
 - `403 Forbidden` — no read access to the source recipe (checked before the body).
 - `404 Not Found` — source recipe does not exist.
 - `422 Unprocessable` — body fails validation (missing or empty name, image the caller may not use, etc.).
+
+### `POST /api/v1/recipes/from-public-link`
+
+Saves a publicly shared recipe as the caller's own (Foodly-FE #869). The link stands in for read access: the caller gets
+the copy and no access to the original.
+
+**Request:** `{ "recipeToken": "q5Yv…" }`, the token of a [public link](#public-recipe-links).
+
+The copy has the content [`GET /public/recipes/:token`](#get-apiv1publicrecipestoken) shows, under exactly the same name
+(no ` (Copy)`): sections, ingredients with their catalog link and `displayName`, tags, nutrition, images, source, notes.
+Shares, ratings, comments and personal notes are not copied. The original stays unchanged. The copy references the same
+images, so they stay when the original is deleted.
+As with every save, `{…}` tag tokens in texts take the spelling of the stored tag.
+
+**Response `200 OK`:** *(full recipe object of the new copy, as for `POST /recipes/:id/copy`)*
+
+**Errors:**
+- `401 Unauthorized` — not signed in.
+- `404 Not Found` — unknown token (also after the recipe was deleted).
+- `410 Gone` — code `LINK_GONE`: the link was revoked or has expired.
+- `422 Unprocessable` — `recipeToken` missing or not a string.
 
 ---
 
@@ -1125,6 +1146,106 @@ Every response of `/api/v1/public/*` (also errors and `429`) carries `X-Robots-T
 Images: the public view loads `mainImage`/`images` through [`GET /images/:hash`](#get-apiv1imageshash), which needs no authentication today. If images move behind Bearer auth or signed URLs (Foodly-FE #504), the public view needs an extra `GET /public/recipes/:token/images/:hash` (not built yet).
 
 Reachability: CORS allows `GET` from the configured `CORS_ALLOWED_ORIGINS` (the frontend that renders the public view), and Caddy proxies every path to the backend, so `/api/v1/public/*` needs no extra configuration.
+
+---
+
+## Invite links (Foodly-FE #868)
+
+Whoever accepts an invite link becomes a direct editor or viewer of the recipe. Owner and editors (effective role) manage
+the links; viewers get `403`. An invite belongs to the recipe, not to its creator. Not to be confused with the
+registration codes under `/admin/invites`. Invites to categories follow with Foodly-FE #872.
+
+Removing someone from the recipe does not revoke its invites: whoever knows an active link they never redeemed can still
+accept it. To keep a removed person out, revoke the active invites as well.
+
+**`Invite`:**
+```json
+{
+  "id": 4,
+  "token": "q5Yv0cVbJ7m6mZ3xg9K0Q3n7bQ1tR8uW2yA4cE6gI8k",
+  "role": "editor",
+  "createdAt": "2026-12-24T10:00:00+00:00",
+  "createdBy": 2,
+  "expiresAt": null,
+  "maxUses": 5,
+  "uses": 1
+}
+```
+`uses` counts the people who got their role through the link; opening the preview does not count.
+
+### `GET /api/v1/recipes/:id/invites`
+
+The recipe's **active** invites (not revoked, not expired), newest first. Used-up invites are included: their
+participants can still open them, and they count towards the limit of 20 until they are revoked.
+
+**Response `200 OK`:** `{ "data": Invite[], "cursor": null }`
+
+**Errors:** `403` (viewer or no access), `404` (recipe does not exist).
+
+### `POST /api/v1/recipes/:id/invites`
+
+**Request:** `{ "role": "editor" | "viewer", "expiresAt"?: string | null, "maxUses"?: number | null }`. `expiresAt` as for
+public links; `maxUses` is 1 to 100, absent or `null` means no limit. A recipe has at most **20** active invites.
+
+**Response `201 Created`:** the new `Invite`.
+
+**Errors:**
+- `400 Bad Request` — `expiresAt` is not an RFC 3339 timestamp string, or not in the future.
+- `403 Forbidden` — viewer or no access.
+- `404 Not Found` — recipe does not exist.
+- `409 Conflict` — the recipe already has 20 active invites.
+- `422 Unprocessable Entity` — `role` missing or not `editor`/`viewer`, or `maxUses` not a whole number from 1 to 100.
+
+### `DELETE /api/v1/recipes/:id/invites/:inviteId`
+
+Revokes an invite; from then on it answers `410`. Whoever accepted it keeps their role. Revoking it again is `204` as well.
+
+**Response `204 No Content`.**
+
+**Errors:** `403` (viewer or no access), `404` (recipe does not exist, or no invite with this id on this recipe).
+
+### `GET /api/v1/public/invites/:token`
+
+**No authentication.** What the link leads to. Same headers and rate limit as
+[`GET /public/recipes/:token`](#get-apiv1publicrecipestoken).
+
+```json
+{
+  "kind": "recipe",
+  "title": "Ofengemüse",
+  "image": { "id": 3, "hash": "ab12…", "name": null },
+  "recipeCount": null,
+  "role": "editor",
+  "inviter": { "displayName": "Anna" },
+  "expiresAt": null
+}
+```
+
+`image` is the recipe's main image or `null`. `recipeCount` is for categories, `null` for a recipe. `inviter` is the
+creator, or the recipe's owner once the creator's account no longer exists. No user ids, emails or recipe content.
+
+A used-up invite still answers `200`, because without authentication the server cannot tell whether a participant asks;
+accepting it reports `INVITE_USED_UP`.
+
+**Errors:** `404` (unknown token, also after the recipe was deleted), `410` (code `LINK_GONE`: revoked or expired), `429`.
+
+### `POST /api/v1/invites/:token/accept`
+
+Makes the caller a direct editor or viewer. No request body.
+
+**Response `200 OK`:** `{ "kind": "recipe", "id": 12, "role": "editor", "changed": true }`
+
+`role` is the caller's effective role afterwards. `changed` is `false` when they already had the same or a higher
+effective role (also as owner or through a group): nothing changes and nothing is counted. A viewer becomes an editor
+through an editor invite and keeps their `added_at` (`myAccessSince`).
+
+**Errors**, checked in this order (the unchanged `200` comes after `410 LINK_GONE`):
+- `404 Not Found` — unknown token.
+- `410 Gone` — code `LINK_GONE`: revoked or expired, also for participants.
+- `409 Conflict` — code `INVITE_ALREADY_USED`: the caller redeemed this invite before and no longer has its role (left,
+  removed or given a lower one). They need a new invite.
+- `410 Gone` — code `INVITE_USED_UP`: `maxUses` people have accepted it.
+- `409 Conflict` — code `CONFLICT`: the recipe already has 100 editors or viewers; not counted.
 
 ---
 
@@ -1600,9 +1721,11 @@ user); a deleted recipe only removes its entries in `sources`, the item stays.
 {
   "id": 3, "groupId": 4, "name": "Wocheneinkauf", "version": 17, "createdBy": 2,
   "updatedAt": "2026-12-16T18:00:00+00:00",
+  "categoryOrder": ["gemuese", "obst", "…all 18 categories…", "sonstiges"],
   "items": [
     {
-      "id": 41, "position": 0, "name": "Butter", "ingredientId": 12, "category": "milchprodukte_eier",
+      "id": 41, "position": 0, "name": "Butter", "ingredientId": 12, "category": "backzutaten",
+      "defaultCategory": "milchprodukte_eier",
       "amount": 500, "unit": "g", "note": null,
       "checked": true, "checkedBy": 5, "checkedAt": "2026-12-16T18:00:00+00:00",
       "createdBy": 2, "createdAt": "2026-12-16T17:00:00+00:00",
@@ -1614,11 +1737,14 @@ user); a deleted recipe only removes its entries in `sources`, the item stays.
   ]
 }
 ```
-Items are ordered by `position`, then `id`. `category` is the catalog ingredient's category, `sonstiges` without one.
+Items are ordered by `position`, then `id`. `categoryOrder` always holds every category once: the list's own order
+(Foodly-FE #856) or the catalog order; a category added to the catalog later comes last in a stored order. `category`
+is the one that applies: the list's choice for the ingredient (see `PATCH` below), else the default.
+`defaultCategory` is what a reset leads to: the ingredient's catalog category, `sonstiges` without an ingredient.
 `amount` has up to three decimals (whole values as JSON integers). `sources` are the recipes (and plan entries) an
 item was added for ("für A, B"; "Erstellt aus n Rezepten" = distinct `recipeId`s); `recipeName` is `null` without
 access to the recipe. `version` grows with every change of the list, its items or their sources, including cascades
-(a deleted recipe or ingredient, a renamed recipe); it can grow by more than one per request.
+(a deleted recipe or ingredient, a renamed recipe, an ingredient's changed catalog category); it can grow by more than one per request.
 
 ### `GET /api/v1/shopping-lists`
 
@@ -1645,6 +1771,12 @@ polling). CORS allows `If-None-Match` and exposes `ETag` (#624). A reader's acce
 ### `PUT /api/v1/shopping-lists/:id`
 
 `{ "name": "…" }` (1–60 characters). **Response `200 OK`:** the list.
+
+### `PUT /api/v1/shopping-lists/:id/category-order`
+
+`{ "order": ["sonstiges", "gemuese", …] }` — every category exactly once, `sonstiges` anywhere; `null` resets to the
+catalog order, sending that order is the same. Applies to this list for everyone who uses it. **Response `200 OK`:** the list. `422` — a missing,
+doubled or unknown category, or no `order` field; nothing is stored.
 
 ### `DELETE /api/v1/shopping-lists/:id`
 
@@ -1674,11 +1806,17 @@ decimals); `unit` (≤ 40) and `note` (≤ 500) trimmed, blank = `null`. `recipe
 
 ### `PATCH /api/v1/shopping-lists/:id/items/:itemId`
 
-`{ "checked": true, "name": "…", "amount": 2, "unit": "kg", "note": "…", "position": 0 }`, every field optional;
+`{ "checked": true, "name": "…", "amount": 2, "unit": "kg", "note": "…", "category": "obst", "position": 0 }`, every field optional;
 `null` clears `amount`, `unit` and `note`. `checked` **sets** the value, it does not toggle: repeating a request (the
 offline queue) changes nothing, not even the version. `checked: true` sets `checkedBy`/`checkedAt` (kept when it was
 checked already), `false` clears them. `position` moves the item to that index (0 = first, past the end = last) and
 numbers the list again. **Response `200 OK`:** the list. `404` — not an item of this list.
+
+`category` (#856) applies to the ingredient in this list, not only to the item: every item with the same
+`ingredientId`, or for free text the same name ignoring case, open or checked, gets it, and so do items added later,
+also after the last one was deleted. `null` resets to `defaultCategory`; the default itself is not remembered, so
+choosing it is the same. Other lists are not affected. Renaming alone keeps an item's category; with `name` in the
+same request the choice is remembered for the new name. `422` — an unknown category.
 
 ### `DELETE /api/v1/shopping-lists/:id/items/:itemId`
 
@@ -2198,6 +2336,7 @@ CORS_ALLOWED_ORIGINS=https://app.example.com
 | `PUT`    | `/api/v1/recipes/:id`                 | yes  | Update recipe                                    |
 | `DELETE` | `/api/v1/recipes/:id`                 | yes  | Delete recipe                                    |
 | `POST`   | `/api/v1/recipes/:id/copy`            | yes  | Copy recipe to own                               |
+| `POST`   | `/api/v1/recipes/from-public-link`    | yes  | Save a publicly shared recipe as own             |
 | `PUT`    | `/api/v1/recipes/:id/editors`         | yes  | Set editor list                                  |
 | `PUT`    | `/api/v1/recipes/:id/viewers`         | yes  | Set viewer list                                  |
 | `PUT`    | `/api/v1/recipes/:id/groups`          | yes  | Set editor and viewer groups                     |
@@ -2207,6 +2346,11 @@ CORS_ALLOWED_ORIGINS=https://app.example.com
 | `POST`   | `/api/v1/recipes/:id/public-links`    | yes  | Create public link (owner/editor)                |
 | `DELETE` | `/api/v1/recipes/:id/public-links/:lid` | yes | Revoke public link (owner/editor)               |
 | `GET`    | `/api/v1/public/recipes/:token`       | no   | Read recipe via public link (rate limited)       |
+| `GET`    | `/api/v1/recipes/:id/invites`         | yes  | List active invite links (owner/editor)          |
+| `POST`   | `/api/v1/recipes/:id/invites`         | yes  | Create invite link (owner/editor)                |
+| `DELETE` | `/api/v1/recipes/:id/invites/:inviteId` | yes | Revoke invite link (owner/editor)               |
+| `GET`    | `/api/v1/public/invites/:token`       | no   | Preview an invite link (rate limited)            |
+| `POST`   | `/api/v1/invites/:token/accept`       | yes  | Accept an invite link                            |
 | `PUT`    | `/api/v1/recipes/:id/ratings/me`      | yes  | Set own rating                                   |
 | `DELETE` | `/api/v1/recipes/:id/ratings/me`      | yes  | Remove own rating                                |
 | `GET`    | `/api/v1/recipes/:id/notes/me`        | yes  | Own private note                                 |
@@ -2235,6 +2379,7 @@ CORS_ALLOWED_ORIGINS=https://app.example.com
 | `POST`   | `/api/v1/shopping-lists`              | yes  | Create a list                                    |
 | `GET`    | `/api/v1/shopping-lists/:id`          | yes  | List with items (ETag/304 for polling)           |
 | `PUT`    | `/api/v1/shopping-lists/:id`          | yes  | Rename a list                                    |
+| `PUT`    | `/api/v1/shopping-lists/:id/category-order` | yes | Set or reset the list's category order      |
 | `DELETE` | `/api/v1/shopping-lists/:id`          | yes  | Delete a list                                    |
 | `POST`   | `/api/v1/shopping-lists/:id/items`    | yes  | Add items (merged on the server)                 |
 | `PATCH`  | `/api/v1/shopping-lists/:id/items/:itemId` | yes | Check, edit or move an item                  |

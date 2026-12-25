@@ -6,9 +6,11 @@ mod comments;
 mod helpers;
 mod notes;
 mod public_links;
+mod share_invites;
 mod sharing;
 
 pub use public_links::{PUBLIC_RATE_LIMIT_BURST, public_router};
+pub use share_invites::invites_router;
 
 use crate::models::recipe::{
     CreateRecipe, ImageRef, Order, Recipe, RecipeAccessRights, RecipeFilters, RecipePreview,
@@ -65,6 +67,7 @@ pub fn router() -> Router<AppState> {
         .route("/", get(list_recipes).post(create_recipe))
         .route("/search", post(search_recipes))
         .route("/sync-state", get(sync_state))
+        .route("/from-public-link", post(public_links::copy_from_link))
         .route(
             "/{id}",
             get(get_recipe).put(update_recipe).delete(delete_recipe),
@@ -98,6 +101,14 @@ pub fn router() -> Router<AppState> {
         .route(
             "/{id}/public-links/{link_id}",
             delete(public_links::revoke_link),
+        )
+        .route(
+            "/{id}/invites",
+            get(share_invites::list_invites).post(share_invites::create_invite),
+        )
+        .route(
+            "/{id}/invites/{invite_id}",
+            delete(share_invites::revoke_invite),
         )
 }
 
