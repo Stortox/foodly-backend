@@ -2,7 +2,8 @@
 //!
 //! Each test gets a fresh, isolated database. The harness connects to the
 //! admin database, creates a uniquely-named test database, applies the
-//! embedded migrations, and hands back a diesel-async pool for it.
+//! embedded migrations, and hands back a diesel-async pool for it. The database
+//! is dropped with that pool, see [`test_db`].
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -12,7 +13,7 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
-use diesel_async::{AsyncConnection, AsyncPgConnection, SimpleAsyncConnection};
+use diesel_async::{AsyncPgConnection, SimpleAsyncConnection};
 use foodly_backend::db::DbPool;
 use foodly_backend::services::invites::{RegistrationMode, create_codes, list_codes};
 use foodly_backend::{AppState, app};
@@ -53,6 +54,14 @@ async fn test_pool() -> DbPool {
         }
         let _ = dotenvy::dotenv();
     });
+    let pool = test_db::TestDb::create(&admin_url()).await.into_pool();
+
+    foodly_backend::db::run_migrations(&pool).await.unwrap();
+    pool
+}
+
+/// The admin database, used only to create and drop the per-test databases.
+fn admin_url() -> String {
     let base = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
         let user = std::env::var("POSTGRES_USER").unwrap_or_else(|_| "postgres".to_string());
         let password =
@@ -62,38 +71,278 @@ async fn test_pool() -> DbPool {
         format!("postgres://{user}:{password}@{host}:{port}/foodly")
     });
 
-    // The admin database, used only to create/drop the per-test database.
-    let admin_url = match base.rsplit_once('/') {
+    match base.rsplit_once('/') {
         Some((prefix, _db)) => format!("{prefix}/postgres"),
-        None => base.clone(),
-    };
+        None => base,
+    }
+}
 
-    let n = DB_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let test_db = format!("foodly_test_{}_{}", std::process::id(), n);
-    let test_url = match base.rsplit_once('/') {
-        Some((prefix, _db)) => format!("{prefix}/{test_db}"),
-        None => base.clone(),
-    };
+/// Lifecycle of the per-test databases `foodly_test_<run>_<n>` (Foodly-FE #928).
+///
+/// A database is dropped together with the last clone of its pool, so also when the test panics.
+/// What a killed run leaves behind is swept by the next one.
+///
+/// `<run>` is a random number per test process. The process holds a Postgres advisory lock on it
+/// until it exits; the server releases the lock when the connection ends, however the process
+/// died. A free lock therefore proves that the run is over, which a process id (reusable, and
+/// meaningless across machines or containers) does not.
+mod test_db {
+    use std::collections::BTreeSet;
+    use std::sync::OnceLock;
+    use std::sync::atomic::Ordering;
 
-    {
-        let mut admin = AsyncPgConnection::establish(&admin_url).await.unwrap();
-        admin
-            .batch_execute(&format!("DROP DATABASE IF EXISTS {test_db}"))
-            .await
-            .unwrap();
-        admin
-            .batch_execute(&format!("CREATE DATABASE {test_db}"))
-            .await
-            .unwrap();
+    use diesel::sql_types::{BigInt, Bool, Text};
+    use diesel_async::pooled_connection::deadpool::Pool;
+    use diesel_async::pooled_connection::{AsyncDieselConnectionManager, ManagerConfig};
+    use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
+    use foodly_backend::db::DbPool;
+
+    use super::DB_COUNTER;
+
+    const PREFIX: &str = "foodly_test_";
+
+    #[derive(diesel::QueryableByName)]
+    struct Name {
+        #[diesel(sql_type = Text)]
+        name: String,
     }
 
-    let config = AsyncDieselConnectionManager::<AsyncPgConnection>::new(test_url);
-    let pool = diesel_async::pooled_connection::deadpool::Pool::builder(config)
-        .build()
-        .unwrap();
+    #[derive(diesel::QueryableByName)]
+    struct Flag {
+        #[diesel(sql_type = Bool)]
+        value: bool,
+    }
 
-    foodly_backend::db::run_migrations(&pool).await.unwrap();
-    pool
+    /// Owns one test database and drops it on `Drop`.
+    pub struct TestDb {
+        admin_url: String,
+        name: String,
+    }
+
+    impl TestDb {
+        pub async fn create(admin_url: &str) -> Self {
+            Self::create_for_run(admin_url, current_run(admin_url)).await
+        }
+
+        async fn create_for_run(admin_url: &str, run: u64) -> Self {
+            let n = DB_COUNTER.fetch_add(1, Ordering::SeqCst);
+            // Built before CREATE, so a failure from here on is cleaned up as well.
+            let db = Self {
+                admin_url: admin_url.to_string(),
+                name: format!("{PREFIX}{run:016x}_{n}"),
+            };
+            let mut admin = AsyncPgConnection::establish(admin_url).await.unwrap();
+            admin
+                .batch_execute(&format!("CREATE DATABASE {}", db.name))
+                .await
+                .unwrap();
+            db
+        }
+
+        /// A pool on this database that keeps it alive: the connection manager owns `self`
+        /// through its setup callback and goes away with the pool's last clone.
+        pub fn into_pool(self) -> DbPool {
+            let url = match self.admin_url.rsplit_once('/') {
+                Some((prefix, _db)) => format!("{prefix}/{}", self.name),
+                None => self.admin_url.clone(),
+            };
+            let mut config = ManagerConfig::<AsyncPgConnection>::default();
+            let connect = config.custom_setup;
+            config.custom_setup = Box::new(move |url| {
+                let _keep_alive = &self;
+                connect(url)
+            });
+            let manager = AsyncDieselConnectionManager::new_with_config(url, config);
+            Pool::builder(manager).build().unwrap()
+        }
+    }
+
+    impl Drop for TestDb {
+        fn drop(&mut self) {
+            let (admin_url, name) = (self.admin_url.clone(), self.name.clone());
+            // Drop runs inside the test's runtime, which cannot block on a future itself.
+            let result = std::thread::spawn(move || {
+                block_on(async {
+                    let mut admin = AsyncPgConnection::establish(&admin_url).await?;
+                    drop_database(&mut admin, &name).await?;
+                    anyhow::Ok(())
+                })
+            })
+            .join();
+            // No panic: during a failing test's unwinding it would abort the whole run.
+            if !matches!(result, Ok(Ok(()))) {
+                eprintln!("could not drop test database {}: {result:?}", self.name);
+            }
+        }
+    }
+
+    fn block_on<F: Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    /// `FORCE` ends connections that are still open, e.g. those of the pool being dropped.
+    async fn drop_database(admin: &mut AsyncPgConnection, name: &str) -> diesel::QueryResult<()> {
+        assert!(name.starts_with(PREFIX), "not a test database: {name}");
+        admin
+            .batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+            .await
+    }
+
+    /// This process's run number. The first call locks it and sweeps the leftovers of dead runs.
+    fn current_run(admin_url: &str) -> u64 {
+        static RUN: OnceLock<u64> = OnceLock::new();
+        *RUN.get_or_init(|| {
+            let run = rand::random();
+            let admin_url = admin_url.to_string();
+            let (ready, wait) = std::sync::mpsc::channel();
+            // A thread of its own, because the connection has to outlive the first test's runtime.
+            std::thread::spawn(move || {
+                block_on(async {
+                    let mut admin = AsyncPgConnection::establish(&admin_url).await.unwrap();
+                    assert!(try_lock(&mut admin, run).await, "run number {run} is taken");
+                    sweep(&mut admin).await;
+                    ready.send(()).unwrap();
+                    std::future::pending::<()>().await;
+                });
+            });
+            wait.recv().expect("test database setup failed");
+            run
+        })
+    }
+
+    /// The lock key is the run number's bit pattern. Advisory locks are per database, so these
+    /// (in the admin database) never meet the app's own.
+    async fn try_lock(admin: &mut AsyncPgConnection, run: u64) -> bool {
+        diesel::sql_query("SELECT pg_try_advisory_lock($1) AS value")
+            .bind::<BigInt, _>(run.cast_signed())
+            .get_result::<Flag>(admin)
+            .await
+            .unwrap()
+            .value
+    }
+
+    /// The run a database belongs to; `None` for names this harness does not produce. That
+    /// includes the older `foodly_test_<pid>_<n>`, whose runs hold no lock and so might be alive.
+    fn run_of(name: &str) -> Option<u64> {
+        let (run, n) = name.strip_prefix(PREFIX)?.split_once('_')?;
+        n.parse::<u32>().ok()?;
+        let run_number = u64::from_str_radix(run, 16).ok()?;
+        (format!("{run_number:016x}") == run).then_some(run_number)
+    }
+
+    /// Drops the databases of all runs whose lock is free. Holding that lock meanwhile keeps
+    /// other sweepers off the same run.
+    async fn sweep(admin: &mut AsyncPgConnection) {
+        let names: Vec<String> =
+            diesel::sql_query("SELECT datname::text AS name FROM pg_database ORDER BY datname")
+                .load::<Name>(admin)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| row.name)
+                .collect();
+        let runs: BTreeSet<u64> = names.iter().filter_map(|name| run_of(name)).collect();
+        for run in runs {
+            if !try_lock(admin, run).await {
+                continue;
+            }
+            for name in names.iter().filter(|name| run_of(name) == Some(run)) {
+                if let Err(error) = drop_database(admin, name).await {
+                    eprintln!("could not drop leftover test database {name}: {error}");
+                }
+            }
+            diesel::sql_query("SELECT pg_advisory_unlock($1)")
+                .bind::<BigInt, _>(run.cast_signed())
+                .execute(admin)
+                .await
+                .unwrap();
+        }
+    }
+
+    mod tests {
+        use super::*;
+
+        /// Goes through `test_pool` for its environment setup; returns the admin URL it used.
+        async fn admin_url() -> String {
+            drop(crate::test_pool().await);
+            crate::admin_url()
+        }
+
+        async fn exists(admin: &mut AsyncPgConnection, name: &str) -> bool {
+            diesel::sql_query("SELECT EXISTS (SELECT FROM pg_database WHERE datname = $1) AS value")
+                .bind::<Text, _>(name)
+                .get_result::<Flag>(admin)
+                .await
+                .unwrap()
+                .value
+        }
+
+        #[tokio::test]
+        async fn database_is_dropped_with_its_pool_despite_open_connections() {
+            let url = admin_url().await;
+            let mut admin = AsyncPgConnection::establish(&url).await.unwrap();
+            let db = TestDb::create(&url).await;
+            let name = db.name.clone();
+            let pool = db.into_pool();
+            let clone = pool.clone();
+            let _open = pool.get().await.unwrap();
+
+            drop(pool);
+            assert!(exists(&mut admin, &name).await, "a clone is still in use");
+            drop(clone);
+            assert!(!exists(&mut admin, &name).await);
+        }
+
+        #[tokio::test]
+        async fn database_is_dropped_when_the_test_panics() {
+            let url = admin_url().await;
+            let mut admin = AsyncPgConnection::establish(&url).await.unwrap();
+            let db = TestDb::create(&url).await;
+            let name = db.name.clone();
+            let failing = tokio::spawn(async move {
+                let pool = db.into_pool();
+                let _open = pool.get().await.unwrap();
+                panic!("expected by this test");
+            });
+            assert!(failing.await.unwrap_err().is_panic());
+            assert!(!exists(&mut admin, &name).await);
+        }
+
+        #[tokio::test]
+        async fn sweep_drops_dead_runs_and_spares_live_ones() {
+            let url = admin_url().await;
+            let mut admin = AsyncPgConnection::establish(&url).await.unwrap();
+            let mut other_run = AsyncPgConnection::establish(&url).await.unwrap();
+            let live = rand::random();
+            assert!(try_lock(&mut other_run, live).await);
+            let live_db = TestDb::create_for_run(&url, live).await;
+            let dead_db = TestDb::create_for_run(&url, rand::random()).await;
+
+            sweep(&mut admin).await;
+            assert!(!exists(&mut admin, &dead_db.name).await);
+            assert!(exists(&mut admin, &live_db.name).await);
+        }
+
+        #[test]
+        fn only_names_of_this_harness_belong_to_a_run() {
+            assert_eq!(run_of("foodly_test_00000000000000ff_7"), Some(255));
+            for name in [
+                "foodly",
+                "postgres",
+                "foodly_test_1234_7",
+                "foodly_test_00000000000000ff",
+                "foodly_test_00000000000000ff_x",
+                "foodly_test_00000000000000FF_7",
+                "other_00000000000000ff_7",
+            ] {
+                assert_eq!(run_of(name), None, "{name}");
+            }
+        }
+    }
 }
 
 async fn test_state() -> AppState {
@@ -9569,6 +9818,97 @@ mod public_links {
         assert_eq!(status, StatusCode::OK);
     }
 
+    /// The catalog needs a login, so the public view brings the plural along
+    /// (Foodly-FE #896); the signed-in recipe stays as it was.
+    #[tokio::test]
+    async fn public_read_includes_the_plural_of_ingredients() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (owner, _) = user(&app, "Owner").await;
+        exec_sql(
+            &state,
+            "INSERT INTO ingredients (name, name_plural, weight_plural) VALUES
+                 ('Testrübe', 'Testrüben', true),
+                 ('Testbrust', 'Testbrüste', false),
+                 ('Testkeule', 'Testkeulen', NULL),
+                 ('Testsalz', NULL, NULL)",
+        )
+        .await;
+        let lines: Vec<Value> = [
+            "Testrübe",
+            "Testbrust",
+            "Testkeule",
+            "Testsalz",
+            "nach Belieben",
+            "Testrübe",
+        ]
+        .iter()
+        .map(|text| serde_json::json!({ "text": text, "amount": "3", "unit": null }))
+        .collect();
+        let body = serde_json::json!({
+            "name": "Eintopf", "tags": [], "notes": [], "images": [],
+            "sections": [
+                { "name": null, "ingredients": lines[..3], "steps": [] },
+                { "name": "Dazu", "ingredients": lines[3..], "steps": ["Kochen"] }
+            ]
+        });
+        let (status, recipe) =
+            send_json(&app, "POST", "/api/v1/recipes", Some(&owner), Some(body)).await;
+        assert!(status.is_success(), "{recipe}");
+        let id = recipe["id"].as_i64().unwrap();
+        let (_, link) = create_link(&app, &owner, id, Value::Null).await;
+
+        let (status, _, public) = public_get(&app, link["token"].as_str().unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{public}");
+        let refs: Vec<&Value> = public["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|s| s["ingredients"].as_array().unwrap())
+            .map(|i| &i["ingredient"])
+            .collect();
+        let expected = [
+            Some((
+                "Testrübe",
+                serde_json::json!("Testrüben"),
+                Value::Bool(true),
+            )),
+            Some((
+                "Testbrust",
+                serde_json::json!("Testbrüste"),
+                Value::Bool(false),
+            )),
+            Some(("Testkeule", serde_json::json!("Testkeulen"), Value::Null)),
+            Some(("Testsalz", Value::Null, Value::Null)),
+            None,
+            Some((
+                "Testrübe",
+                serde_json::json!("Testrüben"),
+                Value::Bool(true),
+            )),
+        ];
+        assert_eq!(refs.len(), expected.len());
+        for (actual, expected) in refs.iter().zip(expected) {
+            let Some((name, plural, weight_plural)) = expected else {
+                assert!(actual.is_null(), "{actual}");
+                continue;
+            };
+            // Compared as a whole: the keys are there even when `null`, and
+            // nothing else of the catalog is public.
+            assert_eq!(
+                **actual,
+                serde_json::json!({
+                    "id": actual["id"], "name": name,
+                    "plural": plural, "weightPlural": weight_plural
+                })
+            );
+        }
+
+        let first = &recipe["sections"][0]["ingredients"][0]["ingredient"];
+        assert_eq!(first["name"], "Testrübe");
+        assert!(first.get("plural").is_none(), "{first}");
+    }
+
     #[tokio::test]
     async fn public_read_shows_content_only_and_ends_with_the_link() {
         let state = test_state().await;
@@ -9859,7 +10199,16 @@ mod public_links {
         assert_eq!(status, StatusCode::OK, "{copy}");
 
         let (_, _, public) = public_get(&app, link["token"].as_str().unwrap()).await;
-        assert_eq!(content(&copy), content(&public));
+        // Only the public view brings the plural along (#896).
+        let mut public = content(&public);
+        for section in public["sections"].as_array_mut().unwrap() {
+            for line in section["ingredients"].as_array_mut().unwrap() {
+                let ingredient = line["ingredient"].as_object_mut().unwrap();
+                assert!(ingredient.remove("plural").is_some());
+                assert!(ingredient.remove("weightPlural").is_some());
+            }
+        }
+        assert_eq!(content(&copy), public);
         assert_eq!(copy["name"], "Ofengemüse");
         let line = &copy["sections"][0]["ingredients"][0];
         assert_eq!(line["ingredient"]["id"], 900_001);
@@ -13748,7 +14097,8 @@ mod shopping {
         let (_, bens) = call(&app, &ben, "GET", &format!("/shopping-lists/{id}"), None).await;
         assert_eq!(
             bens["items"][0]["sources"],
-            json!([{ "recipeId": private, "recipeName": null, "mealPlanEntryId": entry }])
+            json!([{ "recipeId": private, "recipeName": null, "mealPlanEntryId": entry,
+                     "amount": null, "unit": null }])
         );
         // Ben cannot reference Anna's personal plan entry either.
         let shared = recipe(&app, &ben, "Bens").await;
@@ -13808,11 +14158,12 @@ mod shopping {
             assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
         }
         let (_, body) = call(&app, &anna, "GET", &format!("/shopping-lists/{id}"), None).await;
-        for item in body["items"].as_array().unwrap() {
+        let shares = [(Value::Null, Value::Null), (json!(300), json!("g"))];
+        for (item, (amount, unit)) in body["items"].as_array().unwrap().iter().zip(shares) {
             assert_eq!(
                 item["sources"],
                 json!([{ "recipeId": private, "recipeName": "Annas Geheimrezept",
-                         "mealPlanEntryId": null }]),
+                         "mealPlanEntryId": null, "amount": amount, "unit": unit }]),
                 "equal sources show once: {item}"
             );
         }
@@ -14345,6 +14696,374 @@ mod shopping {
             let names: Vec<&str> = def.split('\'').skip(1).step_by(2).collect();
             assert_eq!(names, CATALOG_ORDER, "{def}");
         }
+    }
+
+    async fn remove_recipe(
+        app: &axum::Router,
+        token: &str,
+        list: i64,
+        recipe: i64,
+    ) -> (StatusCode, Value) {
+        let path = format!("/shopping-lists/{list}/recipes/{recipe}");
+        call(app, token, "DELETE", &path, None).await
+    }
+
+    /// `(recipeId, amount, unit)` per source of an item.
+    fn shares(item: &Value) -> Vec<(i64, Value, Value)> {
+        item["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                (
+                    s["recipeId"].as_i64().unwrap(),
+                    s["amount"].clone(),
+                    s["unit"].clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// A list of Anna's and the catalog id of butter.
+    async fn butter_setup() -> (AppState, axum::Router, String, i64, i64) {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let id = list(&app, &anna, "Einkauf", None).await;
+        let (butter, _) = ingredient(&app, &anna, "Butter").await;
+        (state, app, anna, id, butter)
+    }
+
+    fn line(
+        ingredient: i64,
+        amount: Option<f64>,
+        unit: Option<&str>,
+        recipe: Option<i64>,
+    ) -> Value {
+        json!({ "name": "Butter", "ingredientId": ingredient, "amount": amount, "unit": unit,
+                "recipeId": recipe })
+    }
+
+    /// Foodly-FE #886: each source keeps what it brought along.
+    #[tokio::test]
+    async fn removing_a_recipe_subtracts_its_share() {
+        let (_, app, anna, id, butter) = butter_setup().await;
+        let a = recipe(&app, &anna, "A").await;
+        let b = recipe(&app, &anna, "B").await;
+        let (flour, _) = ingredient(&app, &anna, "Weizenmehl Type 405").await;
+        let g = |amount: f64, recipe| line(butter, Some(amount), Some("g"), recipe);
+
+        let batch = json!([
+            g(200.0, Some(a)),
+            line(butter, Some(0.3), Some("kg"), Some(b)),
+            { "name": "Kerzen", "amount": 2 }
+        ]);
+        let (_, body) = add(&app, &anna, id, batch).await;
+        assert_eq!(
+            items(&body)[0],
+            ("Butter".into(), json!(500), json!("g"), 2)
+        );
+        assert_eq!(
+            shares(&body["items"][0]),
+            vec![(a, json!(200), json!("g")), (b, json!(0.3), json!("kg"))]
+        );
+        assert_eq!(body["items"][0]["manual"], false);
+        assert_eq!(body["items"][1]["manual"], true);
+        let (status, body) = remove_recipe(&app, &anna, id, a).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            items(&body)[0],
+            ("Butter".into(), json!(300), json!("g"), 1)
+        );
+        assert_eq!(
+            shares(&body["items"][0]),
+            vec![(b, json!(0.3), json!("kg"))]
+        );
+
+        // Not on the list (any more): nothing changes.
+        for unknown in [a, 999_999] {
+            let (status, _) = remove_recipe(&app, &anna, id, unknown).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+        assert_eq!(get(&app, &anna, id).await["version"], body["version"]);
+
+        // Added twice: one source with the sum. Its only recipe takes the item along, also checked.
+        let (_, body) = add(&app, &anna, id, json!([g(50.0, Some(b))])).await;
+        assert_eq!(shares(&body["items"][0]), vec![(b, json!(350), json!("g"))]);
+        patch_item(
+            &app,
+            &anna,
+            id,
+            &body["items"][0],
+            json!({ "checked": true }),
+        )
+        .await;
+        let (_, body) = add(&app, &anna, id, json!([g(10.0, Some(b))])).await;
+        assert_eq!(body["items"].as_array().unwrap().len(), 3);
+        let (_, body) = remove_recipe(&app, &anna, id, b).await;
+        assert_eq!(
+            items(&body),
+            vec![("Kerzen".into(), json!(2), Value::Null, 0)]
+        );
+
+        // By hand first or last: that part stays.
+        for order in [[None, Some(a)], [Some(a), None]] {
+            let batch = order.map(|r| g(if r.is_some() { 200.0 } else { 100.0 }, r));
+            let (_, body) = add(&app, &anna, id, json!(batch)).await;
+            assert_eq!(body["items"][1]["amount"], 300);
+            assert_eq!(body["items"][1]["manual"], true);
+            let (_, body) = remove_recipe(&app, &anna, id, a).await;
+            assert_eq!(
+                items(&body)[1],
+                ("Butter".into(), json!(100), json!("g"), 0)
+            );
+            let path = format!("/shopping-lists/{id}/items/{}", body["items"][1]["id"]);
+            call(&app, &anna, "DELETE", &path, None).await;
+        }
+        let batch = json!([
+            line(butter, None, None, None),
+            line(butter, None, None, Some(a))
+        ]);
+        add(&app, &anna, id, batch).await;
+        let (_, body) = remove_recipe(&app, &anna, id, a).await;
+        assert_eq!(
+            items(&body)[1],
+            ("Butter".into(), Value::Null, Value::Null, 0)
+        );
+
+        // More decimals than an item stores: exactly what was added comes off again.
+        let batch = json!([
+            g(500.0, None),
+            line(butter, Some(1.0 / 3.0), Some("kg"), Some(a))
+        ]);
+        let (_, body) = add(&app, &anna, id, batch).await;
+        assert_eq!(body["items"][2]["amount"], 833.333);
+        assert_eq!(
+            shares(&body["items"][2]),
+            vec![(a, json!(0.333), json!("kg"))]
+        );
+        let (_, body) = remove_recipe(&app, &anna, id, a).await;
+        assert_eq!(body["items"][2]["amount"], 500);
+        let batch = json!([
+            { "name": "Mehl", "ingredientId": flour, "amount": 1, "unit": "kg" },
+            { "name": "Mehl", "ingredientId": flour, "amount": 0.0625, "unit": "kg", "recipeId": a }
+        ]);
+        let (_, body) = add(&app, &anna, id, batch).await;
+        assert_eq!(body["items"][3]["amount"], 1.063);
+        let (_, body) = remove_recipe(&app, &anna, id, a).await;
+        assert_eq!(body["items"][3]["amount"], 1);
+    }
+
+    /// The amount was edited by hand, so the shares no longer add up to it.
+    #[tokio::test]
+    async fn removing_a_recipe_after_editing() {
+        let (_, app, anna, id, butter) = butter_setup().await;
+        let a = recipe(&app, &anna, "A").await;
+        let b = recipe(&app, &anna, "B").await;
+        let g = |amount: f64, recipe| line(butter, Some(amount), Some("g"), recipe);
+        let only_a = json!([g(200.0, Some(a))]);
+        let both = json!([g(200.0, Some(a)), g(300.0, Some(b))]);
+        let and_hand = json!([g(200.0, Some(a)), g(100.0, None)]);
+        for (batch, edit, left) in [
+            (&only_a, json!({ "amount": 900 }), None),
+            (
+                &both,
+                json!({ "amount": 450 }),
+                Some((json!(250), json!("g"))),
+            ),
+            // Less than A's share: what B needs.
+            (
+                &both,
+                json!({ "amount": 150 }),
+                Some((json!(300), json!("g"))),
+            ),
+            (
+                &and_hand,
+                json!({ "amount": 250 }),
+                Some((json!(50), json!("g"))),
+            ),
+            (&and_hand, json!({ "amount": 200 }), None),
+            (
+                &both,
+                json!({ "amount": 2, "unit": "Stück" }),
+                Some((json!(2), json!("Stück"))),
+            ),
+            (
+                &both,
+                json!({ "amount": null }),
+                Some((Value::Null, json!("g"))),
+            ),
+        ] {
+            let (_, body) = add(&app, &anna, id, batch.clone()).await;
+            let before = shares(&body["items"][0]);
+            let (_, body) = patch_item(&app, &anna, id, &body["items"][0], edit.clone()).await;
+            assert_eq!(
+                shares(&body["items"][0]),
+                before,
+                "editing leaves the shares"
+            );
+            let version = body["version"].clone();
+            let (status, body) = remove_recipe(&app, &anna, id, a).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_ne!(body["version"], version, "also if only the source goes");
+            let now = body["items"].get(0);
+            let now = now.map(|i| (i["amount"].clone(), i["unit"].clone()));
+            assert_eq!(now, left, "{batch} {edit}");
+            if let Some(item) = body["items"].get(0) {
+                let path = format!("/shopping-lists/{id}/items/{}", item["id"]);
+                call(&app, &anna, "DELETE", &path, None).await;
+            }
+        }
+    }
+
+    /// A recipe deleted in the app leaves nothing by hand behind: the last recipe takes the whole item along.
+    #[tokio::test]
+    async fn removing_the_last_recipe_after_another_was_deleted() {
+        let (_, app, anna, id, butter) = butter_setup().await;
+        let a = recipe(&app, &anna, "A").await;
+        let b = recipe(&app, &anna, "B").await;
+        let batch = json!([
+            line(butter, Some(200.0), Some("g"), Some(a)),
+            line(butter, Some(300.0), Some("g"), Some(b))
+        ]);
+        add(&app, &anna, id, batch).await;
+        call(&app, &anna, "DELETE", &format!("/recipes/{a}"), None).await;
+        let body = get(&app, &anna, id).await;
+        assert_eq!(
+            items(&body),
+            vec![("Butter".into(), json!(500), json!("g"), 1)]
+        );
+        let (status, body) = remove_recipe(&app, &anna, id, b).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["items"], json!([]));
+    }
+
+    /// All plan entries go at once, a member needs no access to the recipe, outsiders get 404.
+    #[tokio::test]
+    async fn removing_a_planned_recipe_from_a_group_list() {
+        let (_, app, anna, own, butter) = butter_setup().await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let (carl, _) = user(&app, "Carl").await;
+        let wg = group(&app, &anna, &[ben_id]).await;
+        let id = list(&app, &anna, "WG", Some(wg)).await;
+        let private = recipe(&app, &anna, "Geheim").await;
+        let mut entries = Vec::new();
+        for day in ["2026-12-21", "2026-12-22", "2026-12-23", "2026-12-24"] {
+            let body = json!({ "date": day, "meal": "dinner", "recipeId": private });
+            let (_, entry) = call(&app, &anna, "POST", "/meal-plan/entries", Some(body)).await;
+            entries.push(entry["id"].clone());
+            let mut item = line(butter, Some(100.0), Some("g"), Some(private));
+            item["mealPlanEntryId"] = entry["id"].clone();
+            add(&app, &anna, id, json!([item])).await;
+        }
+        let (_, body) = add(
+            &app,
+            &ben,
+            id,
+            json!([line(butter, Some(5.0), Some("g"), None)]),
+        )
+        .await;
+        assert_eq!(
+            items(&body),
+            vec![("Butter".into(), json!(405), json!("g"), 4)]
+        );
+        // Two sources that lost their entry and one added without: a single one with the sum.
+        for entry in &entries[..2] {
+            let path = format!("/meal-plan/entries/{entry}");
+            call(&app, &anna, "DELETE", &path, None).await;
+        }
+        let more = json!([line(butter, Some(100.0), Some("g"), Some(private))]);
+        let (_, body) = add(&app, &anna, id, more).await;
+        let g = |amount: i64| (private, json!(amount), json!("g"));
+        assert_eq!(shares(&body["items"][0]), vec![g(300), g(100), g(100)]);
+        // A checked item loses its share like an open one.
+        patch_item(
+            &app,
+            &anna,
+            id,
+            &body["items"][0],
+            json!({ "checked": true }),
+        )
+        .await;
+
+        let (_, tag, _) = get_with_etag(&app, &ben, id, None).await;
+        let (status, _) = remove_recipe(&app, &carl, id, private).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = remove_recipe(&app, &ben, own, private).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) = get_with_etag(&app, &ben, id, tag.as_deref()).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        let (status, body) = remove_recipe(&app, &ben, id, private).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            items(&body),
+            vec![("Butter".into(), json!(5), json!("g"), 0)]
+        );
+        let (status, _, _) = get_with_etag(&app, &ben, id, tag.as_deref()).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// Sources from before migration 035 have no share, items without sources count as added by hand.
+    #[tokio::test]
+    async fn shares_migration() {
+        let (state, app, anna, id, butter) = butter_setup().await;
+        let a = recipe(&app, &anna, "A").await;
+        let b = recipe(&app, &anna, "B").await;
+        let (milk, _) = ingredient(&app, &anna, "Milch").await;
+        let batch = json!([
+            line(butter, Some(200.0), Some("g"), Some(a)),
+            line(butter, Some(300.0), Some("g"), Some(b)),
+            line(milk, Some(1.0), Some("l"), Some(a)),
+            { "name": "Kerzen" }
+        ]);
+        add(&app, &anna, id, batch).await;
+        exec_sql(
+            &state,
+            "ALTER TABLE shopping_list_items DROP COLUMN manual;
+             ALTER TABLE shopping_list_item_sources DROP COLUMN amount, DROP COLUMN unit",
+        )
+        .await;
+        let mut seen = None;
+        for _ in 0..2 {
+            foodly_backend::db::run_migrations(&state.pool)
+                .await
+                .unwrap();
+            let body = get(&app, &anna, id).await;
+            let manual: Vec<&Value> = body["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| &i["manual"])
+                .collect();
+            assert_eq!(manual, [false, false, true]);
+            assert_eq!(*seen.get_or_insert_with(|| body.clone()), body);
+        }
+
+        // An unknown share stays unknown when more is added; removing keeps the amount.
+        let more = json!([line(butter, Some(50.0), Some("g"), Some(a))]);
+        let (_, body) = add(&app, &anna, id, more).await;
+        assert_eq!(
+            shares(&body["items"][0]),
+            vec![(a, Value::Null, Value::Null), (b, Value::Null, Value::Null)]
+        );
+        let (status, body) = remove_recipe(&app, &anna, id, a).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            items(&body),
+            vec![
+                ("Butter".into(), json!(550), json!("g"), 1),
+                ("Kerzen".into(), Value::Null, Value::Null, 0),
+            ]
+        );
+
+        // A deleted recipe leaves its items without sources; the next start does not make them manual.
+        call(&app, &anna, "DELETE", &format!("/recipes/{b}"), None).await;
+        foodly_backend::db::run_migrations(&state.pool)
+            .await
+            .unwrap();
+        let body = get(&app, &anna, id).await;
+        assert_eq!(body["items"][0]["sources"], json!([]));
+        assert_eq!(body["items"][0]["manual"], false);
     }
 
     #[tokio::test]

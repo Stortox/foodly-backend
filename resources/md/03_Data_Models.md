@@ -327,7 +327,8 @@ A personal or group shopping list (Foodly-FE #659): `id`, `groupId` (`null` = pe
 | `note`         | `string \| null`      |                                                                       |
 | `checked`      | `boolean`             | With `checkedBy`/`checkedAt` while checked.                           |
 | `createdBy`, `createdAt` |             |                                                                       |
-| `sources`      | `{ recipeId, recipeName \| null, mealPlanEntryId \| null }[]` | `recipeName` only with access. |
+| `manual`       | `boolean`             | Something without a recipe went into the item (#886).                 |
+| `sources`      | `{ recipeId, recipeName \| null, mealPlanEntryId \| null, amount \| null, unit \| null }[]` | `recipeName` only with access. `amount`/`unit`: the recipe's share as sent; `null` = without an amount or unknown. |
 
 Permissions as in the planner: personal lists for their user, group lists for every person of the group.
 
@@ -383,7 +384,8 @@ user and can change without a new `syncVersion` (group membership).
 
 What `GET /public/recipes/:token` returns: the recipe content (`name`, `tags`, `source`, `time`, `workMinutes`,
 `overallMinutes`, `sizeNumber`, `sizeText`, `sizeNote`, `notes`, `mainImage`, `images`, `sections`, `nutrition`, `updatedAt`) plus
-`author: { displayName }`. No recipe id, no user ids, no shares, ratings, comments or personal notes.
+`author: { displayName }`. Each `ingredient` in `sections` is `{ id, name, plural, weightPlural }`, the last two as in the
+catalog's `Ingredient` (`null` when it has none). No recipe id, no user ids, no shares, ratings, comments or personal notes.
 
 `POST /recipes/from-public-link` (`{ recipeToken }`) saves exactly this content as a `Recipe` of the caller. The copy keeps
 no reference to the original.
