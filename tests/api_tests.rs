@@ -5415,7 +5415,7 @@ mod sharing_groups {
         // Back to the schema before 019, then migrate (twice: idempotent).
         exec_sql(
             &state,
-            "DROP VIEW recipe_access; DROP TABLE recipe_groups; \
+            "DROP VIEW recipe_base_access CASCADE; DROP TABLE recipe_groups; \
              ALTER TABLE group_members DROP COLUMN added_at;",
         )
         .await;
@@ -12079,6 +12079,2544 @@ async fn test_recipe_size_migration_keeps_integers_634() {
 
 // ─── Delta sync: syncVersion, sync-state, ETag (Foodly-FE #624) ─────────
 
+/// Shared categories in the access model (Foodly-FE #870). No route shares a
+/// category yet, so the tests write the shares with SQL.
+mod shared_categories {
+    use super::*;
+    use serde_json::json;
+
+    async fn user(app: &axum::Router, name: &str) -> (String, i64) {
+        let email = format!("{}@example.com", name.to_lowercase());
+        let (token, _) = register_test_user(app, name, &email, "password123").await;
+        let id = me_id(app, &token).await;
+        (token, id)
+    }
+
+    async fn call(
+        app: &axum::Router,
+        token: &str,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        send_json(app, method, &format!("/api/v1{path}"), Some(token), body).await
+    }
+
+    async fn ok(
+        app: &axum::Router,
+        token: &str,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Value {
+        let (status, body) = call(app, token, method, path, body).await;
+        assert!(status.is_success(), "{method} {path}: {status} {body}");
+        body
+    }
+
+    async fn recipe(app: &axum::Router, token: &str, name: &str) -> i64 {
+        create_test_recipe(app, token, name).await["id"]
+            .as_i64()
+            .unwrap()
+    }
+
+    async fn group(app: &axum::Router, owner: &str, members: &[i64]) -> i64 {
+        let body = json!({ "name": "WG", "members": members });
+        ok(app, owner, "POST", "/groups", Some(body)).await["id"]
+            .as_i64()
+            .unwrap()
+    }
+
+    async fn set_members(app: &axum::Router, owner: &str, group: i64, members: &[i64]) {
+        let body = json!({ "members": members });
+        ok(app, owner, "PUT", &format!("/groups/{group}"), Some(body)).await;
+    }
+
+    async fn category(app: &axum::Router, token: &str, recipes: &[i64]) -> i64 {
+        let body = json!({ "name": "Backen", "color": "#fff" });
+        let id = ok(app, token, "POST", "/categories", Some(body)).await["id"]
+            .as_i64()
+            .unwrap();
+        set_recipes(app, token, id, recipes).await;
+        id
+    }
+
+    async fn set_recipes(app: &axum::Router, token: &str, category: i64, recipes: &[i64]) {
+        let path = format!("/categories/{category}/recipes");
+        ok(
+            app,
+            token,
+            "PUT",
+            &path,
+            Some(json!({ "recipeIds": recipes })),
+        )
+        .await;
+    }
+
+    /// Shares the category with a person, `None` ends the share.
+    async fn member(state: &AppState, category: i64, user: i64, role: Option<&str>) {
+        let sql = role.map_or_else(
+            || {
+                format!(
+                    "DELETE FROM user_category_members WHERE category_id = {category} AND user_id = {user}"
+                )
+            },
+            |role| {
+                format!(
+                    "INSERT INTO user_category_members (category_id, user_id, role)
+                     VALUES ({category}, {user}, '{role}')
+                     ON CONFLICT (category_id, user_id) DO UPDATE SET role = EXCLUDED.role"
+                )
+            },
+        );
+        exec_sql(state, &sql).await;
+    }
+
+    async fn group_share(state: &AppState, category: i64, group: i64, role: &str) {
+        exec_sql(
+            state,
+            &format!(
+                "INSERT INTO user_category_groups (category_id, group_id, role)
+                 VALUES ({category}, {group}, '{role}')
+                 ON CONFLICT (category_id, group_id) DO UPDATE SET role = EXCLUDED.role"
+            ),
+        )
+        .await;
+    }
+
+    /// `recipe` is in `category`, added by `user`.
+    async fn added(state: &AppState, category: i64, recipe: i64, user: i64) {
+        exec_sql(
+            state,
+            &format!(
+                "INSERT INTO user_category_recipes (category_id, recipe_id, position, added_by)
+                 VALUES ({category}, {recipe}, 99, {user})"
+            ),
+        )
+        .await;
+    }
+
+    /// The caller's role and `myAccessSince`, checked to be the same in
+    /// `sync-state`, detail and list; `None` without access.
+    async fn access(app: &axum::Router, token: &str, recipe: i64) -> Option<(String, String)> {
+        let find = |list: &Value| {
+            list["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == recipe)
+                .cloned()
+        };
+        let read = |r: &Value| {
+            (
+                r["myRole"].as_str().unwrap().to_string(),
+                r["myAccessSince"].as_str().unwrap().to_string(),
+            )
+        };
+        let synced = find(&ok(app, token, "GET", "/recipes/sync-state", None).await);
+        let listed = find(&ok(app, token, "GET", "/recipes?limit=100", None).await);
+        let (status, detail) = call(app, token, "GET", &format!("/recipes/{recipe}"), None).await;
+        let synced = synced.as_ref().map(read);
+        assert_eq!(synced, listed.as_ref().map(read), "list");
+        if synced.is_some() {
+            assert_eq!(synced, Some(read(&detail)), "detail");
+            assert_eq!(
+                detail["categoryShare"],
+                listed.unwrap()["categoryShare"],
+                "categoryShare"
+            );
+        } else {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{detail}");
+        }
+        synced
+    }
+
+    async fn role(app: &axum::Router, token: &str, recipe: i64) -> Option<String> {
+        access(app, token, recipe).await.map(|(role, _)| role)
+    }
+
+    /// `(syncVersion, categoryShare)`
+    async fn version(app: &axum::Router, token: &str, recipe: i64) -> (i64, Value) {
+        let r = ok(app, token, "GET", &format!("/recipes/{recipe}"), None).await;
+        (
+            r["syncVersion"].as_i64().unwrap(),
+            r["categoryShare"].clone(),
+        )
+    }
+
+    async fn found(app: &axum::Router, token: &str, filters: Value) -> Vec<i64> {
+        let body = json!({ "filters": filters });
+        let list = ok(app, token, "POST", "/recipes/search", Some(body)).await;
+        let ids: Vec<i64> = list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(list["total"], ids.len());
+        ids
+    }
+
+    /// Role in the category × base role of the person who added the recipe,
+    /// for a person and for owner and member of a group: the weaker one wins,
+    /// nobody becomes the owner.
+    #[tokio::test]
+    async fn weaker_of_category_role_and_base_role() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (cook, _) = user(&app, "Cook").await;
+        let (anna, anna_id) = user(&app, "Anna").await;
+        let (person, person_id) = user(&app, "Person").await;
+        let (lead, _) = user(&app, "Lead").await;
+        let (mate, mate_id) = user(&app, "Mate").await;
+        let wg = group(&app, &lead, &[mate_id]).await;
+        let via = group(&app, &cook, &[anna_id]).await;
+
+        // Anna's base roles, directly and through a group.
+        let own = recipe(&app, &anna, "own").await;
+        let mut recipes = vec![(own, Some("editor"), "owner")];
+        for (list, base) in [("editors", "editor"), ("viewers", "viewer")] {
+            let direct = recipe(&app, &cook, base).await;
+            let body = json!({ "userIds": [anna_id] });
+            let path = format!("/recipes/{direct}/{list}");
+            ok(&app, &cook, "PUT", &path, Some(body)).await;
+            recipes.push((direct, Some(base), base));
+            let grouped = recipe(&app, &cook, base).await;
+            let mut body = json!({ "editors": [], "viewers": [] });
+            body[list] = json!([via]);
+            let path = format!("/recipes/{grouped}/groups");
+            ok(&app, &cook, "PUT", &path, Some(body)).await;
+            recipes.push((grouped, Some(base), base));
+        }
+        let none = recipe(&app, &cook, "none").await;
+        recipes.push((none, None, "none"));
+
+        let c = category(&app, &anna, &[]).await;
+        for (id, _, _) in &recipes {
+            added(&state, c, *id, anna_id).await;
+        }
+        for category_role in ["editor", "viewer"] {
+            member(&state, c, person_id, Some(category_role)).await;
+            group_share(&state, c, wg, category_role).await;
+            for (id, base, name) in &recipes {
+                let expected = base.map(|b| {
+                    if b == "viewer" {
+                        "viewer"
+                    } else {
+                        category_role
+                    }
+                });
+                for (who, token) in [("person", &person), ("lead", &lead), ("mate", &mate)] {
+                    assert_eq!(
+                        role(&app, token, *id).await.as_deref(),
+                        expected,
+                        "{who}: category {category_role}, base {name}"
+                    );
+                }
+            }
+            let share = version(&app, &anna, own).await.1;
+            assert_eq!(share, category_role);
+            assert_eq!(version(&app, &cook, none).await.1, Value::Null);
+        }
+        // Anna's own access is what it was.
+        assert_eq!(role(&app, &anna, own).await.as_deref(), Some("owner"));
+        assert_eq!(role(&app, &anna, none).await, None);
+    }
+
+    #[tokio::test]
+    async fn strongest_path_wins_and_since_is_the_earliest() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let soup = recipe(&app, &anna, "Suppe").await;
+        let c = category(&app, &anna, &[soup]).await;
+        let wg = group(&app, &anna, &[ben_id]).await;
+        let since = |day: u32| format!("2026-01-{day:02}T00:00:00+00:00");
+
+        // Only through the category: the latest of share and adding the recipe.
+        member(&state, c, ben_id, Some("editor")).await;
+        exec_sql(
+            &state,
+            "UPDATE user_category_recipes SET added_at = '2026-01-10Z';
+             UPDATE user_category_members SET added_at = '2026-01-05Z'",
+        )
+        .await;
+        let expected = Some(("editor".into(), since(10)));
+        assert_eq!(access(&app, &ben, soup).await, expected);
+        exec_sql(
+            &state,
+            "UPDATE user_category_members SET added_at = '2026-01-20Z'",
+        )
+        .await;
+        let expected = Some(("editor".into(), since(20)));
+        assert_eq!(access(&app, &ben, soup).await, expected);
+
+        // Shared with his group too: joining the group counts there.
+        group_share(&state, c, wg, "viewer").await;
+        exec_sql(
+            &state,
+            "UPDATE user_category_groups SET added_at = '2026-01-12Z';
+             UPDATE group_members SET added_at = '2026-01-15Z'",
+        )
+        .await;
+        let expected = Some(("editor".into(), since(15)));
+        assert_eq!(access(&app, &ben, soup).await, expected);
+
+        // Weaker, but older direct and group shares only move the date.
+        let path = format!("/recipes/{soup}");
+        let body = json!({ "userIds": [ben_id] });
+        ok(
+            &app,
+            &anna,
+            "PUT",
+            &format!("{path}/viewers"),
+            Some(body.clone()),
+        )
+        .await;
+        exec_sql(&state, "UPDATE recipe_viewers SET added_at = '2026-01-03Z'").await;
+        let expected = Some(("editor".into(), since(3)));
+        assert_eq!(access(&app, &ben, soup).await, expected);
+
+        // A stronger direct share beats a viewer role in the category.
+        member(&state, c, ben_id, Some("viewer")).await;
+        assert_eq!(role(&app, &ben, soup).await.as_deref(), Some("viewer"));
+        ok(&app, &anna, "PUT", &format!("{path}/editors"), Some(body)).await;
+        assert_eq!(role(&app, &ben, soup).await.as_deref(), Some("editor"));
+        assert_eq!(role(&app, &anna, soup).await.as_deref(), Some("owner"));
+    }
+
+    /// Two requests that swap the same recipes in two shared categories, and
+    /// a share racing with an added recipe.
+    #[tokio::test]
+    async fn concurrent_changes_neither_deadlock_nor_miss_a_version() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, anna_id) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let first = recipe(&app, &anna, "Eins").await;
+        let second = recipe(&app, &anna, "Zwei").await;
+        let one = category(&app, &anna, &[first]).await;
+        let two = category(&app, &anna, &[second]).await;
+        for c in [one, two] {
+            member(&state, c, ben_id, Some("viewer")).await;
+        }
+        for round in 0..10 {
+            let (a, b) = if round % 2 == 0 {
+                ([second], [first])
+            } else {
+                ([first], [second])
+            };
+            tokio::join!(
+                set_recipes(&app, &anna, one, &a),
+                set_recipes(&app, &anna, two, &b)
+            );
+        }
+        assert_eq!(role(&app, &ben, first).await.as_deref(), Some("viewer"));
+
+        // The share waits for the transaction that adds the recipe, then
+        // bumps it.
+        let c = category(&app, &anna, &[]).await;
+        let mut adding = state.pool.get().await.unwrap();
+        adding
+            .batch_execute(&format!(
+                "BEGIN; INSERT INTO user_category_recipes (category_id, recipe_id, added_by)
+                 VALUES ({c}, {first}, {anna_id})"
+            ))
+            .await
+            .unwrap();
+        let before = version(&app, &anna, first).await.0;
+        let sharing = tokio::spawn({
+            let state = state.clone();
+            async move { member(&state, c, ben_id, Some("editor")).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!sharing.is_finished());
+        adding.batch_execute("COMMIT").await.unwrap();
+        sharing.await.unwrap();
+        assert_eq!(
+            version(&app, &anna, first).await,
+            (before + 1, json!("editor"))
+        );
+    }
+
+    /// An admin hands the group to a member: the old owner keeps the date
+    /// their access through the group's category share counts from.
+    #[tokio::test]
+    async fn new_group_owner_keeps_the_dates() {
+        let mut state = test_state().await;
+        state.admin_emails =
+            foodly_backend::services::admin::parse_admin_emails("admin@example.com");
+        let app = app(state.clone());
+        // Admin addresses cannot be registered.
+        let (admin, admin_id) = user(&app, "Boss").await;
+        exec_sql(
+            &state,
+            &format!("UPDATE users SET email = 'admin@example.com' WHERE id = {admin_id}"),
+        )
+        .await;
+        let (anna, _) = user(&app, "Anna").await;
+        let (ben, _) = user(&app, "Ben").await;
+        let (carl, carl_id) = user(&app, "Carl").await;
+        let soup = recipe(&app, &anna, "Suppe").await;
+        let c = category(&app, &anna, &[soup]).await;
+        let wg = group(&app, &ben, &[carl_id]).await;
+        group_share(&state, c, wg, "editor").await;
+        exec_sql(
+            &state,
+            "UPDATE user_category_recipes SET added_at = '2026-01-01Z';
+             UPDATE user_category_groups SET added_at = '2026-01-02Z';
+             UPDATE group_members SET added_at = '2026-01-05Z'",
+        )
+        .await;
+        let since = |day: u32| Some(("editor".into(), format!("2026-01-{day:02}T00:00:00+00:00")));
+        assert_eq!(access(&app, &ben, soup).await, since(2));
+        assert_eq!(access(&app, &carl, soup).await, since(5));
+        let body = json!({ "userId": carl_id });
+        let path = format!("/admin/groups/{wg}/owner");
+        ok(&app, &admin, "PUT", &path, Some(body)).await;
+        assert_eq!(access(&app, &ben, soup).await, since(2));
+    }
+
+    /// What an editor adds is visible to the owner and everyone else in the
+    /// category, for as long as the editor is part of it.
+    #[tokio::test]
+    async fn recipes_added_by_an_editor() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let (carl, carl_id) = user(&app, "Carl").await;
+        let (cook, cook_id) = user(&app, "Cook").await;
+        let cake = recipe(&app, &ben, "Kuchen").await;
+        let seen = recipe(&app, &cook, "Nur ansehen").await;
+        let body = json!({ "userIds": [ben_id] });
+        let path = format!("/recipes/{seen}/viewers");
+        ok(&app, &cook, "PUT", &path, Some(body)).await;
+        let c = category(&app, &anna, &[]).await;
+        member(&state, c, ben_id, Some("editor")).await;
+        member(&state, c, carl_id, Some("editor")).await;
+        added(&state, c, cake, ben_id).await;
+        added(&state, c, seen, ben_id).await;
+
+        for (who, token) in [("owner", &anna), ("participant", &carl)] {
+            let cake_role = role(&app, token, cake).await;
+            assert_eq!(cake_role.as_deref(), Some("editor"), "{who}");
+            let seen_role = role(&app, token, seen).await;
+            assert_eq!(seen_role.as_deref(), Some("viewer"), "{who}");
+        }
+        assert_eq!(version(&app, &ben, seen).await.1, "viewer");
+        assert_eq!(role(&app, &cook, cake).await, None);
+
+        // As a viewer his recipes stay.
+        member(&state, c, ben_id, Some("viewer")).await;
+        assert_eq!(role(&app, &anna, cake).await.as_deref(), Some("editor"));
+        assert_eq!(role(&app, &carl, cake).await.as_deref(), Some("editor"));
+
+        // Gone from the category: gone for all who have no other access.
+        let body = json!({ "userIds": [carl_id] });
+        let path = format!("/recipes/{cake}/viewers");
+        ok(&app, &ben, "PUT", &path, Some(body)).await;
+        let (before, _) = version(&app, &ben, cake).await;
+        member(&state, c, ben_id, None).await;
+        assert_eq!(role(&app, &anna, cake).await, None);
+        assert_eq!(role(&app, &anna, seen).await, None);
+        assert_eq!(role(&app, &carl, cake).await.as_deref(), Some("viewer"));
+        assert_eq!(role(&app, &ben, cake).await.as_deref(), Some("owner"));
+        let (after, share) = version(&app, &ben, cake).await;
+        assert!(after > before);
+        assert_eq!(share, Value::Null);
+
+        // The same when he takes part only through a group and leaves it. The
+        // group's owner takes part as well.
+        let wg = group(&app, &cook, &[ben_id]).await;
+        group_share(&state, c, wg, "editor").await;
+        assert_eq!(role(&app, &anna, cake).await.as_deref(), Some("editor"));
+        assert_eq!(role(&app, &cook, cake).await.as_deref(), Some("editor"));
+        let (before, share) = version(&app, &ben, cake).await;
+        assert_eq!(share, "editor");
+        let path = format!("/groups/{wg}/members/me");
+        ok(&app, &ben, "DELETE", &path, None).await;
+        assert_eq!(role(&app, &anna, cake).await, None);
+        assert_eq!(role(&app, &cook, cake).await, None);
+        let (after, share) = version(&app, &ben, cake).await;
+        assert!(after > before, "leaving the group changes categoryShare");
+        assert_eq!(share, Value::Null);
+
+        // What the group's owner adds counts too.
+        let stew = recipe(&app, &cook, "Eintopf").await;
+        added(&state, c, stew, cook_id).await;
+        assert_eq!(role(&app, &anna, stew).await.as_deref(), Some("editor"));
+    }
+
+    /// Access through a category is not passed on through a second one, and
+    /// two people cannot keep each other's access alive.
+    #[tokio::test]
+    async fn no_chains_and_no_circles() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (cook, _) = user(&app, "Cook").await;
+        let (anna, anna_id) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let (carl, carl_id) = user(&app, "Carl").await;
+        let soup = recipe(&app, &cook, "Suppe").await;
+        let viewers = format!("/recipes/{soup}/viewers");
+        let body = json!({ "userIds": [anna_id] });
+        ok(&app, &cook, "PUT", &viewers, Some(body)).await;
+
+        let annas = category(&app, &anna, &[soup]).await;
+        member(&state, annas, ben_id, Some("editor")).await;
+        assert_eq!(role(&app, &ben, soup).await.as_deref(), Some("viewer"));
+        // Ben may sort it into his own category, which he shares.
+        let bens = category(&app, &ben, &[soup]).await;
+        member(&state, bens, anna_id, Some("editor")).await;
+        member(&state, bens, carl_id, Some("editor")).await;
+        assert_eq!(role(&app, &carl, soup).await, None);
+        // It is in his list and his filter, for nobody else.
+        let filter = json!({ "categories": [bens] });
+        assert_eq!(found(&app, &ben, filter.clone()).await, [soup]);
+        assert!(found(&app, &anna, filter).await.is_empty());
+
+        let body = json!({ "userIds": [] });
+        ok(&app, &cook, "PUT", &viewers, Some(body)).await;
+        for token in [&anna, &ben, &carl] {
+            assert_eq!(role(&app, token, soup).await, None);
+        }
+        assert_eq!(version(&app, &cook, soup).await.1, Value::Null);
+    }
+
+    #[tokio::test]
+    async fn access_ends_with_every_part_of_the_path() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (cook, _) = user(&app, "Cook").await;
+        let (anna, anna_id) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let soup = recipe(&app, &cook, "Suppe").await;
+        let editors = format!("/recipes/{soup}/editors");
+        let base = |ids: &[i64]| Some(json!({ "userIds": ids }));
+        ok(&app, &cook, "PUT", &editors, base(&[anna_id])).await;
+        let c = category(&app, &anna, &[soup]).await;
+        let wg = group(&app, &anna, &[ben_id]).await;
+        let editor = Some("editor");
+
+        member(&state, c, ben_id, editor).await;
+        assert_eq!(role(&app, &ben, soup).await.as_deref(), editor);
+        // Editors through a category edit, but do not delete.
+        let path = format!("/recipes/{soup}");
+        let body = json!({ "name": "Suppe neu", "sections": [] });
+        ok(&app, &ben, "PUT", &path, Some(body)).await;
+        let (status, _) = call(&app, &ben, "DELETE", &path, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Taken out of the category.
+        set_recipes(&app, &anna, c, &[]).await;
+        assert_eq!(role(&app, &ben, soup).await, None);
+        set_recipes(&app, &anna, c, &[soup]).await;
+        assert_eq!(role(&app, &ben, soup).await.as_deref(), editor);
+        // Share ended.
+        member(&state, c, ben_id, None).await;
+        assert_eq!(role(&app, &ben, soup).await, None);
+        // Left the group.
+        group_share(&state, c, wg, "editor").await;
+        assert_eq!(role(&app, &ben, soup).await.as_deref(), editor);
+        set_members(&app, &anna, wg, &[]).await;
+        assert_eq!(role(&app, &ben, soup).await, None);
+        set_members(&app, &anna, wg, &[ben_id]).await;
+        // Base role lowered, then taken away.
+        let viewers = format!("/recipes/{soup}/viewers");
+        ok(&app, &cook, "PUT", &viewers, base(&[anna_id])).await;
+        assert_eq!(role(&app, &ben, soup).await.as_deref(), Some("viewer"));
+        ok(&app, &cook, "PUT", &viewers, base(&[])).await;
+        assert_eq!(role(&app, &ben, soup).await, None);
+        ok(&app, &cook, "PUT", &editors, base(&[anna_id])).await;
+        assert_eq!(role(&app, &ben, soup).await.as_deref(), editor);
+        // Category deleted.
+        ok(&app, &anna, "DELETE", &format!("/categories/{c}"), None).await;
+        assert_eq!(role(&app, &ben, soup).await, None);
+        assert_eq!(role(&app, &anna, soup).await.as_deref(), editor);
+    }
+
+    /// Meal plans and shopping lists follow the same view; entries survive
+    /// the end of the access without name and image.
+    #[tokio::test]
+    async fn plans_and_shopping_list() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let (_carl, carl_id) = user(&app, "Carl").await;
+        let image = upload_image_id(&app, &anna, &test_png(b"870 main")).await;
+        let body = json!({ "name": "Suppe", "sections": [], "mainImage": image });
+        let soup = ok(&app, &anna, "POST", "/recipes", Some(body)).await["id"]
+            .as_i64()
+            .unwrap();
+        let c = category(&app, &anna, &[soup]).await;
+        let wg = group(&app, &ben, &[carl_id]).await;
+        let entry = |group: Value| {
+            Some(
+                json!({ "date": "2026-12-28", "meal": "dinner", "recipeId": soup,
+                         "servings": 2, "groupId": group }),
+            )
+        };
+        let entries = "/meal-plan/entries";
+
+        let (status, _) = call(&app, &ben, "POST", entries, entry(Value::Null)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        // Shared with Ben alone: his plan, not the group's.
+        member(&state, c, ben_id, Some("viewer")).await;
+        ok(&app, &ben, "POST", entries, entry(Value::Null)).await;
+        let (status, _) = call(&app, &ben, "POST", entries, entry(json!(wg))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        group_share(&state, c, wg, "viewer").await;
+        ok(&app, &ben, "POST", entries, entry(json!(wg))).await;
+
+        let body = json!({ "name": "Einkauf" });
+        let list = ok(&app, &ben, "POST", "/shopping-lists", Some(body)).await["id"].clone();
+        let list = format!("/shopping-lists/{list}");
+        let body = json!({ "items": [{ "name": "Salz", "recipeId": soup }] });
+        ok(&app, &ben, "POST", &format!("{list}/items"), Some(body)).await;
+
+        let plan = "/meal-plan?from=2026-12-28&to=2026-12-28";
+        for shared in [true, false] {
+            if !shared {
+                exec_sql(
+                    &state,
+                    "DELETE FROM user_category_members; DELETE FROM user_category_groups",
+                )
+                .await;
+            }
+            let planned = ok(&app, &ben, "GET", plan, None).await;
+            let planned = planned["data"].as_array().unwrap();
+            assert_eq!(planned.len(), 2);
+            for e in planned {
+                let recipe = &e["recipe"];
+                assert_eq!(recipe["id"], soup);
+                assert_eq!(recipe["name"].is_string(), shared, "{e}");
+                assert_eq!(recipe["mainImage"].is_object(), shared, "{e}");
+            }
+            let items = ok(&app, &ben, "GET", &list, None).await;
+            let source = &items["items"][0]["sources"][0];
+            assert_eq!(source["recipeId"], soup);
+            assert_eq!(source["recipeName"].is_string(), shared, "{source}");
+        }
+    }
+
+    #[tokio::test]
+    async fn filters_count_category_shares() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let (carl, _) = user(&app, "Carl").await;
+        let alone = recipe(&app, &anna, "Allein").await;
+        let soup = recipe(&app, &anna, "Suppe").await;
+        let c = category(&app, &anna, &[soup]).await;
+        let own = category(&app, &anna, &[alone, soup]).await;
+        let wg = group(&app, &anna, &[ben_id]).await;
+        let state_filter = |s: &str| json!({ "shareStates": [s] });
+
+        assert_eq!(
+            found(&app, &anna, state_filter("private")).await,
+            [alone, soup]
+        );
+        group_share(&state, c, wg, "viewer").await;
+        assert_eq!(found(&app, &anna, state_filter("private")).await, [alone]);
+        assert_eq!(found(&app, &anna, state_filter("shared")).await, [soup]);
+        let collaborative = found(&app, &anna, state_filter("collaborative")).await;
+        assert!(collaborative.is_empty());
+        group_share(&state, c, wg, "editor").await;
+        let collaborative = found(&app, &ben, state_filter("collaborative")).await;
+        assert_eq!(collaborative, [soup]);
+        assert_eq!(found(&app, &ben, json!({ "group": wg })).await, [soup]);
+        assert_eq!(
+            found(&app, &ben, json!({ "accessRights": ["editor"] })).await,
+            [soup]
+        );
+
+        // Own and shared categories work, an unknown or foreign id finds
+        // nothing, even if the caller sees the recipe in it.
+        assert_eq!(
+            found(&app, &ben, json!({ "categories": [c] })).await,
+            [soup]
+        );
+        let both = json!({ "categories": [c, own] });
+        assert_eq!(found(&app, &anna, both.clone()).await, [soup]);
+        assert!(found(&app, &ben, both).await.is_empty());
+        for id in [own, 999_999] {
+            assert!(
+                found(&app, &ben, json!({ "categories": [id] }))
+                    .await
+                    .is_empty()
+            );
+        }
+        assert!(
+            found(&app, &carl, json!({ "categories": [c] }))
+                .await
+                .is_empty()
+        );
+    }
+
+    /// `syncVersion` moves with `categoryShare`; private categories and pure
+    /// reordering count nothing.
+    #[tokio::test]
+    async fn sync_version_follows_category_shares() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, anna_id) = user(&app, "Anna").await;
+        let (_ben, ben_id) = user(&app, "Ben").await;
+        let soup = recipe(&app, &anna, "Suppe").await;
+        let cake = recipe(&app, &anna, "Kuchen").await;
+        let updated = get_recipe_json(&app, &anna, soup).await["updatedAt"].clone();
+
+        let v = version(&app, &anna, soup).await;
+        let c = category(&app, &anna, &[soup]).await;
+        set_recipes(&app, &anna, c, &[]).await;
+        set_recipes(&app, &anna, c, &[soup, cake]).await;
+        assert_eq!(version(&app, &anna, soup).await, v, "private category");
+
+        // Every step that changes the share moves the version, once each.
+        let steps = [
+            (
+                format!("INSERT INTO user_category_members VALUES ({c}, {ben_id}, 'viewer')"),
+                json!("viewer"),
+            ),
+            (
+                "UPDATE user_category_members SET role = 'editor'".into(),
+                json!("editor"),
+            ),
+            (
+                format!("DELETE FROM user_category_recipes WHERE recipe_id = {soup}"),
+                Value::Null,
+            ),
+            (
+                format!(
+                    "INSERT INTO user_category_recipes (category_id, recipe_id, added_by)
+                     VALUES ({c}, {soup}, {anna_id})"
+                ),
+                json!("editor"),
+            ),
+            ("DELETE FROM user_category_members".into(), Value::Null),
+        ];
+        for (expected, (sql, share)) in (v.0 + 1..).zip(steps) {
+            exec_sql(&state, &sql).await;
+            assert_eq!(version(&app, &anna, soup).await, (expected, share), "{sql}");
+        }
+
+        member(&state, c, ben_id, Some("viewer")).await;
+        set_recipes(&app, &anna, c, &[cake, soup]).await;
+        let v = version(&app, &anna, soup).await;
+        set_recipes(&app, &anna, c, &[soup, cake]).await;
+        assert_eq!(version(&app, &anna, soup).await, v, "reordered");
+
+        // Groups share too, and deleting the group or the category ends it.
+        member(&state, c, ben_id, None).await;
+        let wg = group(&app, &anna, &[ben_id]).await;
+        let before = version(&app, &anna, soup).await.0;
+        group_share(&state, c, wg, "viewer").await;
+        let v = version(&app, &anna, soup).await;
+        assert_eq!(v, (before + 1, json!("viewer")));
+        ok(&app, &anna, "DELETE", &format!("/groups/{wg}"), None).await;
+        let after = version(&app, &anna, soup).await;
+        assert!(after.0 > v.0 && after.1.is_null(), "{after:?}");
+        member(&state, c, ben_id, Some("viewer")).await;
+        let v = version(&app, &anna, soup).await;
+        ok(&app, &anna, "DELETE", &format!("/categories/{c}"), None).await;
+        let after = version(&app, &anna, soup).await;
+        assert!(after.0 > v.0 && after.1.is_null(), "{after:?}");
+
+        // So does deleting the account of the only other participant, who
+        // had added the recipe.
+        let c = category(&app, &anna, &[]).await;
+        member(&state, c, ben_id, Some("editor")).await;
+        let body = json!({ "userIds": [ben_id] });
+        let path = format!("/recipes/{cake}/viewers");
+        ok(&app, &anna, "PUT", &path, Some(body)).await;
+        added(&state, c, cake, ben_id).await;
+        let v = version(&app, &anna, cake).await;
+        assert_eq!(v.1, "viewer");
+        exec_sql(&state, &format!("DELETE FROM users WHERE id = {ben_id}")).await;
+        let after = version(&app, &anna, cake).await;
+        assert!(after.0 > v.0 && after.1.is_null(), "{after:?}");
+
+        let now = get_recipe_json(&app, &anna, soup).await["updatedAt"].clone();
+        assert_eq!(now, updated, "shares are no content");
+    }
+
+    /// Setting the list writes only the differences, and running the
+    /// migrations again changes nothing and never drops the category path.
+    #[tokio::test]
+    async fn rows_and_access_survive_edits_and_migrations() {
+        #[derive(diesel::QueryableByName)]
+        struct Text {
+            #[diesel(sql_type = diesel::sql_types::Text)]
+            v: String,
+        }
+        async fn rows(state: &AppState) -> String {
+            use diesel_async::RunQueryDsl;
+            let mut conn = state.pool.get().await.unwrap();
+            diesel::sql_query(
+                "SELECT concat_ws(E'\n',
+                     (SELECT string_agg(r::text, ',' ORDER BY category_id, position) FROM user_category_recipes r),
+                     (SELECT string_agg(id || ':' || sync_version, ',' ORDER BY id) FROM recipes)) AS v",
+            )
+            .get_result::<Text>(&mut conn)
+            .await
+            .unwrap()
+            .v
+        }
+
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let soup = recipe(&app, &anna, "Suppe").await;
+        let cake = recipe(&app, &anna, "Kuchen").await;
+        let c = category(&app, &anna, &[soup]).await;
+        member(&state, c, ben_id, Some("editor")).await;
+        exec_sql(
+            &state,
+            "UPDATE user_category_recipes SET added_at = '2026-01-01Z';
+             UPDATE user_category_members SET added_at = '2026-01-01Z'",
+        )
+        .await;
+        let expected = Some(("editor".into(), "2026-01-01T00:00:00+00:00".into()));
+        set_recipes(&app, &anna, c, &[cake, soup]).await;
+        assert_eq!(access(&app, &ben, soup).await, expected);
+
+        let before = rows(&state).await;
+        for _ in 0..2 {
+            foodly_backend::db::run_migrations(&state.pool)
+                .await
+                .unwrap();
+        }
+        assert_eq!(rows(&state).await, before);
+        // A backend rolled back to before 036 does not send `added_by`.
+        exec_sql(
+            &state,
+            &format!(
+                "DELETE FROM user_category_recipes WHERE recipe_id = {soup};
+                 INSERT INTO user_category_recipes (category_id, recipe_id, position)
+                 VALUES ({c}, {soup}, 1);
+                 UPDATE user_category_recipes SET added_at = '2026-01-01Z'"
+            ),
+        )
+        .await;
+        assert_eq!(access(&app, &ben, soup).await, expected);
+        let before = rows(&state).await;
+        // 019 alone, as between two migrations of a start.
+        exec_sql(
+            &state,
+            include_str!("../src/db/migrations/019_recipe_groups.sql"),
+        )
+        .await;
+        assert_eq!(access(&app, &ben, soup).await, expected);
+
+        // Rows from before the migration belong to the category's owner.
+        exec_sql(
+            &state,
+            "ALTER TABLE user_category_recipes ALTER COLUMN added_by DROP NOT NULL;
+             UPDATE user_category_recipes SET added_by = NULL",
+        )
+        .await;
+        assert_eq!(role(&app, &ben, soup).await, None);
+        foodly_backend::db::run_migrations(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(access(&app, &ben, soup).await, expected);
+        assert_eq!(rows(&state).await, before);
+    }
+
+    // ─── Endpoints (Foodly-FE #871) ─────────────────────────────────────
+
+    /// Shares over the API; answers the members.
+    async fn share(
+        app: &axum::Router,
+        owner: &str,
+        category: i64,
+        who: (&str, i64),
+        role: &str,
+    ) -> Value {
+        let path = format!("/categories/{category}/{}/{}", who.0, who.1);
+        ok(app, owner, "PUT", &path, Some(json!({ "role": role }))).await
+    }
+
+    /// The caller's categories including shared ones, by id.
+    async fn categories(app: &axum::Router, token: &str) -> Vec<Value> {
+        let list = ok(app, token, "GET", "/categories?include=shared", None).await;
+        list["data"].as_array().unwrap().clone()
+    }
+
+    async fn seen_category(app: &axum::Router, token: &str, category: i64) -> Option<Value> {
+        categories(app, token)
+            .await
+            .into_iter()
+            .find(|c| c["id"] == category)
+    }
+
+    #[tokio::test]
+    async fn list_shows_shared_categories_only_on_request() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, anna_id) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let (carl, carl_id) = user(&app, "Carl").await;
+        let soup = recipe(&app, &anna, "Suppe").await;
+        let c = category(&app, &anna, &[soup]).await;
+        let own_only = ok(&app, &ben, "GET", "/categories", None).await;
+        let category_before = seen_category(&app, &anna, c).await.unwrap();
+        assert_eq!(category_before["shared"], false);
+        assert_eq!(category_before["myRole"], "owner");
+        assert_eq!(category_before["hasPublicLink"], false);
+        assert_eq!(category_before["myRecipes"], json!([soup]));
+        assert_eq!(category_before["privateRecipes"], json!([]));
+
+        share(&app, &anna, c, ("members", ben_id), "editor").await;
+        let wg = group(&app, &anna, &[carl_id]).await;
+        share(&app, &anna, c, ("groups", wg), "viewer").await;
+
+        // Without the parameter: exactly what it was, for participants.
+        assert_eq!(ok(&app, &ben, "GET", "/categories", None).await, own_only);
+        let (status, _) = call(&app, &ben, "GET", "/categories?include=all", None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        for (token, role) in [(&ben, "editor"), (&carl, "viewer")] {
+            let shared = seen_category(&app, token, c).await.unwrap();
+            assert_eq!(shared["myRole"], role);
+            assert_eq!(shared["user"], anna_id);
+            assert_eq!(shared["shared"], true);
+            assert_eq!(shared["recipes"], json!([soup]));
+            assert_eq!(shared["myRecipes"], json!([]));
+            // Not sorted yet: at the end.
+            assert_eq!(categories(&app, token).await.last().unwrap()["id"], c);
+        }
+        let paged = "/categories?include=shared&limit=1";
+        let first = ok(&app, &ben, "GET", paged, None).await;
+        assert_eq!(first["cursor"], "2");
+        let second = ok(&app, &ben, "GET", &format!("{paged}&page=2"), None).await;
+        assert_eq!(second["data"][0]["id"], c);
+        assert_eq!(second["cursor"], Value::Null);
+
+        // Added later: everyone sees it at once.
+        let cake = recipe(&app, &anna, "Kuchen").await;
+        set_recipes(&app, &anna, c, &[cake, soup]).await;
+        for token in [&ben, &carl] {
+            let shared = seen_category(&app, token, c).await.unwrap();
+            assert_eq!(shared["recipes"], json!([cake, soup]));
+            assert!(role(&app, token, cake).await.is_some());
+        }
+    }
+
+    /// `myRecipes`, `privateRecipes`, and rows that stopped counting.
+    #[tokio::test]
+    async fn lists_of_a_category_depend_on_who_asks() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let (carl, carl_id) = user(&app, "Carl").await;
+        let soup = recipe(&app, &anna, "Suppe").await;
+        let cake = recipe(&app, &ben, "Kuchen").await;
+        let theirs = category(&app, &anna, &[soup]).await;
+        share(&app, &anna, theirs, ("members", ben_id), "viewer").await;
+
+        // Ben sees the soup only through Anna's category, so in his own one
+        // it stays private.
+        let c = category(&app, &ben, &[soup, cake]).await;
+        share(&app, &ben, c, ("members", carl_id), "editor").await;
+        let tea = recipe(&app, &carl, "Tee").await;
+        added(&state, c, tea, carl_id).await;
+
+        let owner_view = seen_category(&app, &ben, c).await.unwrap();
+        assert_eq!(owner_view["recipes"], json!([soup, cake, tea]));
+        assert_eq!(owner_view["myRecipes"], json!([soup, cake]));
+        assert_eq!(owner_view["privateRecipes"], json!([soup]));
+        let carls_view = seen_category(&app, &carl, c).await.unwrap();
+        assert_eq!(carls_view["recipes"], json!([cake, tea]));
+        assert_eq!(carls_view["myRecipes"], json!([tea]));
+        assert_eq!(carls_view["privateRecipes"], json!([]));
+        assert_eq!(role(&app, &carl, soup).await, None);
+
+        // Carl leaves: his recipe is gone for the owner too, and is back when
+        // he takes part again.
+        let leave = format!("/categories/{c}/members/me");
+        ok(&app, &carl, "DELETE", &leave, None).await;
+        assert!(seen_category(&app, &carl, c).await.is_none());
+        let owner_view = seen_category(&app, &ben, c).await.unwrap();
+        assert_eq!(owner_view["recipes"], json!([soup, cake]));
+        share(&app, &ben, c, ("members", carl_id), "viewer").await;
+        let owner_view = seen_category(&app, &ben, c).await.unwrap();
+        assert_eq!(owner_view["recipes"], json!([soup, cake, tea]));
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_changes_shares_and_deletes() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let (carl, carl_id) = user(&app, "Carl").await;
+        let (dora, dora_id) = user(&app, "Dora").await;
+        let soup = recipe(&app, &anna, "Suppe").await;
+        let c = category(&app, &anna, &[soup]).await;
+        let wg = group(&app, &anna, &[ben_id, carl_id]).await;
+        share(&app, &anna, c, ("members", ben_id), "editor").await;
+        share(&app, &anna, c, ("groups", wg), "viewer").await;
+        let before = seen_category(&app, &anna, c).await;
+
+        let meta = json!({ "name": "Neu", "color": "#000" });
+        let role_body = json!({ "role": "editor" });
+        let requests = [
+            ("PUT", format!("/categories/{c}"), Some(meta)),
+            ("DELETE", format!("/categories/{c}"), None),
+            (
+                "PUT",
+                format!("/categories/{c}/owner"),
+                Some(json!({ "userId": ben_id })),
+            ),
+            (
+                "PUT",
+                format!("/categories/{c}/members/{dora_id}"),
+                Some(role_body.clone()),
+            ),
+            ("DELETE", format!("/categories/{c}/members/{ben_id}"), None),
+            (
+                "PUT",
+                format!("/categories/{c}/groups/{wg}"),
+                Some(role_body),
+            ),
+            ("DELETE", format!("/categories/{c}/groups/{wg}"), None),
+        ];
+        for (method, path, body) in &requests {
+            for (token, expected) in [
+                (&ben, StatusCode::FORBIDDEN),
+                (&carl, StatusCode::FORBIDDEN),
+                (&dora, StatusCode::NOT_FOUND),
+            ] {
+                let (status, _) = call(&app, token, method, path, body.clone()).await;
+                assert_eq!(status, expected, "{method} {path}");
+            }
+        }
+        for path in ["members", "members/me"] {
+            let method = if path == "members" { "GET" } else { "DELETE" };
+            let path = format!("/categories/{c}/{path}");
+            let (status, _) = call(&app, &dora, method, &path, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+        }
+        assert_eq!(seen_category(&app, &anna, c).await, before);
+
+        // Everyone in the category sees who else is.
+        let members = format!("/categories/{c}/members");
+        let expected = ok(&app, &anna, "GET", &members, None).await;
+        assert_eq!(expected["members"][0]["userId"], ben_id);
+        assert_eq!(expected["members"][0]["role"], "editor");
+        assert_eq!(expected["groups"][0]["groupId"], wg);
+        assert_eq!(expected["groups"][0]["name"], "WG");
+        for token in [&ben, &carl] {
+            assert_eq!(ok(&app, token, "GET", &members, None).await, expected);
+        }
+
+        // Deleting ends the share, the recipes stay.
+        assert!(role(&app, &ben, soup).await.is_some());
+        ok(&app, &anna, "DELETE", &format!("/categories/{c}"), None).await;
+        assert!(seen_category(&app, &ben, c).await.is_none());
+        assert_eq!(role(&app, &ben, soup).await, None);
+        assert_eq!(role(&app, &anna, soup).await.as_deref(), Some("owner"));
+    }
+
+    #[tokio::test]
+    async fn transfer_keeps_recipes_access_and_positions() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, anna_id) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let (carl, carl_id) = user(&app, "Carl").await;
+        let (dora, dora_id) = user(&app, "Dora").await;
+        let soup = recipe(&app, &anna, "Suppe").await;
+        let c = category(&app, &anna, &[soup]).await;
+        let last = category(&app, &anna, &[]).await;
+        let cake = recipe(&app, &ben, "Kuchen").await;
+        let wg = group(&app, &anna, &[dora_id]).await;
+        share(&app, &anna, c, ("members", ben_id), "editor").await;
+        share(&app, &anna, c, ("members", carl_id), "viewer").await;
+        share(&app, &anna, c, ("groups", wg), "editor").await;
+        added(&state, c, cake, ben_id).await;
+        // Added before anyone joined, as after a long time of use.
+        exec_sql(
+            &state,
+            "UPDATE user_category_recipes SET added_at = '2026-01-01Z';
+             UPDATE user_category_members SET added_at = '2026-01-02Z';
+             UPDATE user_category_groups SET added_at = '2026-01-02Z'",
+        )
+        .await;
+        // Ben sorted it first, Anna has it between two others.
+        let bens_first = categories(&app, &ben).await[0]["id"].clone();
+        let body = json!({ "categoryIds": [c, bens_first] });
+        ok(&app, &ben, "PUT", "/categories/order", Some(body)).await;
+        let order = |list: Vec<Value>| -> Vec<Value> {
+            list.into_iter().map(|c| c["id"].clone()).collect()
+        };
+        let orders = (
+            order(categories(&app, &anna).await),
+            order(categories(&app, &ben).await),
+        );
+        assert_eq!(orders.0.last().unwrap(), &json!(last));
+
+        let path = format!("/categories/{c}/owner");
+        for target in [anna_id, carl_id, dora_id, 999_999] {
+            let body = json!({ "userId": target });
+            let (status, body) = call(&app, &anna, "PUT", &path, Some(body)).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{target} {body}");
+        }
+        let mut before = Vec::new();
+        for token in [&anna, &ben, &carl, &dora] {
+            for r in [soup, cake] {
+                before.push(role(&app, token, r).await);
+            }
+        }
+        let since = access(&app, &anna, cake).await;
+
+        let body = json!({ "userId": ben_id });
+        let answer = ok(&app, &anna, "PUT", &path, Some(body)).await;
+        assert_eq!(answer["user"], ben_id);
+        assert_eq!(answer["myRole"], "editor");
+        assert_eq!(answer["recipes"], json!([soup, cake]));
+        assert_eq!(answer["myRecipes"], json!([soup]));
+
+        let mut after = Vec::new();
+        for token in [&anna, &ben, &carl, &dora] {
+            for r in [soup, cake] {
+                after.push(role(&app, token, r).await);
+            }
+        }
+        assert_eq!(after, before);
+        assert!(after.iter().all(Option::is_some));
+        assert_eq!(access(&app, &anna, cake).await, since);
+        assert_eq!(order(categories(&app, &anna).await), orders.0);
+        assert_eq!(order(categories(&app, &ben).await), orders.1);
+        // Ben is the owner now, also for older apps.
+        let own = ok(&app, &ben, "GET", "/categories", None).await;
+        assert_eq!(own["data"][0]["id"], c);
+        let own = seen_category(&app, &ben, c).await.unwrap();
+        assert_eq!(own["myRole"], "owner");
+        assert_eq!(own["recipes"], json!([soup, cake]));
+        let members = ok(&app, &ben, "GET", &format!("/categories/{c}/members"), None).await;
+        assert_eq!(members["owner"], ben_id);
+        assert_eq!(members["members"].as_array().unwrap().len(), 2);
+        let (status, _) = call(
+            &app,
+            &anna,
+            "PUT",
+            &path,
+            Some(json!({ "userId": carl_id })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn sharing_checks_people_groups_and_limits() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, anna_id) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let c = category(&app, &anna, &[]).await;
+        let hidden = group(&app, &ben, &[]).await;
+        let joined = group(&app, &ben, &[anna_id]).await;
+        let editor = json!({ "role": "editor" });
+        for (path, body) in [
+            (format!("members/{anna_id}"), editor.clone()),
+            ("members/999999".into(), editor.clone()),
+            (format!("members/{ben_id}"), json!({ "role": "owner" })),
+            (format!("groups/{hidden}"), editor.clone()),
+            ("groups/999999".into(), editor.clone()),
+        ] {
+            let path = format!("/categories/{c}/{path}");
+            let (status, answer) = call(&app, &anna, "PUT", &path, Some(body)).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path} {answer}");
+        }
+        share(&app, &anna, c, ("groups", joined), "editor").await;
+
+        // Anna leaves the group: it stays and can be removed, not changed.
+        set_members(&app, &ben, joined, &[]).await;
+        share(&app, &anna, c, ("groups", joined), "editor").await;
+        let path = format!("/categories/{c}/groups/{joined}");
+        let (status, _) = call(&app, &anna, "PUT", &path, Some(json!({ "role": "viewer" }))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        for _ in 0..2 {
+            let (status, _) = call(&app, &anna, "DELETE", &path, None).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+        }
+
+        exec_sql(
+            &state,
+            &format!(
+                "INSERT INTO users (name, email, password_hash)
+                 SELECT 'U' || g, 'u' || g || '@example.com', 'x' FROM generate_series(1, 100) g;
+                 INSERT INTO user_category_members (category_id, user_id, role)
+                 SELECT {c}, id, 'viewer' FROM users WHERE email LIKE 'u%@example.com';
+                 INSERT INTO groups (name, owner_id)
+                 SELECT 'Voll', {anna_id} FROM generate_series(1, 101);
+                 INSERT INTO user_category_groups (category_id, group_id, role)
+                 SELECT {c}, id, 'viewer' FROM groups WHERE name = 'Voll' ORDER BY id LIMIT 100"
+            ),
+        )
+        .await;
+        let groups = ok(&app, &anna, "GET", "/groups", None).await;
+        let max = groups["data"].as_array().unwrap().iter();
+        let max = max.map(|g| g["id"].as_i64().unwrap()).max().unwrap();
+        for path in [format!("members/{ben_id}"), format!("groups/{max}")] {
+            let path = format!("/categories/{c}/{path}");
+            let (status, answer) = call(&app, &anna, "PUT", &path, Some(editor.clone())).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}");
+            let message = answer["error"]["message"].as_str().unwrap();
+            assert!(message.contains("at most 100"), "{message}");
+        }
+        // A full list still allows changing a role.
+        let members = ok(
+            &app,
+            &anna,
+            "GET",
+            &format!("/categories/{c}/members"),
+            None,
+        )
+        .await;
+        let one = members["members"][0]["userId"].as_i64().unwrap();
+        share(&app, &anna, c, ("members", one), "editor").await;
+    }
+
+    #[tokio::test]
+    async fn changing_a_role_keeps_the_date_and_parallel_changes_all_count() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let (_, ben_id) = user(&app, "Ben").await;
+        let (_, carl_id) = user(&app, "Carl").await;
+        let (_, dora_id) = user(&app, "Dora").await;
+        let c = category(&app, &anna, &[]).await;
+        let wg = group(&app, &anna, &[]).await;
+        let first = share(&app, &anna, c, ("members", ben_id), "viewer").await;
+        let first = share(&app, &anna, c, ("groups", wg), "viewer").await["groups"][0]
+            .as_object()
+            .map(|g| (first["members"][0]["addedAt"].clone(), g["addedAt"].clone()))
+            .unwrap();
+        share(&app, &anna, c, ("members", ben_id), "editor").await;
+        let now = share(&app, &anna, c, ("groups", wg), "editor").await;
+        assert_eq!(now["members"][0]["role"], "editor");
+        assert_eq!(now["groups"][0]["role"], "editor");
+        assert_eq!(now["members"][0]["addedAt"], first.0);
+        assert_eq!(now["groups"][0]["addedAt"], first.1);
+
+        let bens = format!("/categories/{c}/members/{ben_id}");
+        tokio::join!(
+            share(&app, &anna, c, ("members", carl_id), "editor"),
+            share(&app, &anna, c, ("members", dora_id), "viewer"),
+            ok(&app, &anna, "DELETE", &bens, None),
+        );
+        let members = ok(
+            &app,
+            &anna,
+            "GET",
+            &format!("/categories/{c}/members"),
+            None,
+        )
+        .await;
+        let members: Vec<_> = members["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                (
+                    m["userId"].as_i64().unwrap(),
+                    m["role"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        let expected = vec![(carl_id, "editor".into()), (dora_id, "viewer".into())];
+        assert_eq!(members, expected);
+    }
+
+    #[tokio::test]
+    async fn leaving_a_category_and_its_recipes() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let soup = recipe(&app, &anna, "Suppe").await;
+        let c = category(&app, &anna, &[soup]).await;
+        let wg = group(&app, &anna, &[ben_id]).await;
+        share(&app, &anna, c, ("members", ben_id), "editor").await;
+        share(&app, &anna, c, ("groups", wg), "viewer").await;
+        let leave = format!("/categories/{c}/members/me");
+        let (status, _) = call(&app, &anna, "DELETE", &leave, None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // The recipe itself cannot be left, only the category.
+        let leave_recipe = format!("/recipes/{soup}/members/me");
+        let (status, body) = call(&app, &ben, "DELETE", &leave_recipe, None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "ACCESS_VIA_CATEGORY");
+
+        // His own share goes, the group still has him in.
+        let (status, _) = call(&app, &ben, "DELETE", &leave, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(role(&app, &ben, soup).await.as_deref(), Some("viewer"));
+        let (status, body) = call(&app, &ben, "DELETE", &leave, None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "ACCESS_VIA_GROUP");
+
+        // Through a group of the recipe: the answer is the one from before.
+        let path = format!("/recipes/{soup}/groups");
+        let body = json!({ "editors": [], "viewers": [wg] });
+        ok(&app, &anna, "PUT", &path, Some(body)).await;
+        let (status, body) = call(&app, &ben, "DELETE", &leave_recipe, None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_ne!(body["error"]["code"], "ACCESS_VIA_CATEGORY");
+    }
+
+    #[tokio::test]
+    async fn sorting_shared_categories_is_personal() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let (carl, _) = user(&app, "Carl").await;
+        let c = category(&app, &anna, &[]).await;
+        share(&app, &anna, c, ("members", ben_id), "viewer").await;
+        let own = category(&app, &ben, &[]).await;
+        let annas = categories(&app, &anna).await;
+        let favorites = categories(&app, &ben).await[0]["id"].as_i64().unwrap();
+        let foreign = category(&app, &carl, &[]).await;
+        let carls = categories(&app, &carl).await;
+
+        let sort = async |ids: &[i64]| {
+            let body = json!({ "categoryIds": ids });
+            let answer = ok(&app, &ben, "PUT", "/categories/order", Some(body)).await;
+            let sorted = |list: &Value| -> Vec<i64> {
+                let list = list.as_array().unwrap().iter();
+                list.map(|c| c["id"].as_i64().unwrap()).collect()
+            };
+            let listed = sorted(&json!(categories(&app, &ben).await));
+            (sorted(&answer["data"]), listed)
+        };
+        let all = vec![own, c, favorites];
+        assert_eq!(sort(&all).await, (all.clone(), all.clone()));
+        // Someone else's category is ignored.
+        let (answered, listed) = sort(&[foreign, c, favorites, own]).await;
+        assert_eq!(answered, [c, favorites, own]);
+        assert_eq!(listed, [c, favorites, own]);
+        // An older app only knows its own.
+        let (answered, _) = sort(&[own, favorites]).await;
+        assert_eq!(answered, [own, favorites]);
+        let list = ok(&app, &ben, "GET", "/categories", None).await;
+        assert_eq!(list["data"][0]["id"], own);
+        assert_eq!(list["data"][1]["id"], favorites);
+
+        assert_eq!(categories(&app, &anna).await, annas);
+        assert_eq!(categories(&app, &carl).await, carls);
+    }
+
+    /// The owner of a recipe sees which categories pass it on, and through
+    /// whom, but not what they are called.
+    #[tokio::test]
+    async fn recipe_access_names_people_not_categories() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (cook, _) = user(&app, "Cook").await;
+        let (anna, anna_id) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let (carl, carl_id) = user(&app, "Carl").await;
+        let (dora, _) = user(&app, "Dora").await;
+        let soup = recipe(&app, &cook, "Suppe").await;
+        let body = json!({ "userIds": [ben_id] });
+        let editors = format!("/recipes/{soup}/editors");
+        ok(&app, &cook, "PUT", &editors, Some(body)).await;
+        let path = format!("/recipes/{soup}/access");
+        let none = json!({ "categories": [] });
+        assert_eq!(ok(&app, &cook, "GET", &path, None).await, none);
+
+        let c = category(&app, &anna, &[]).await;
+        share(&app, &anna, c, ("members", ben_id), "editor").await;
+        share(&app, &anna, c, ("members", carl_id), "viewer").await;
+        // Carl is in both ways and counts once.
+        let wg = group(&app, &anna, &[carl_id]).await;
+        share(&app, &anna, c, ("groups", wg), "viewer").await;
+        added(&state, c, soup, ben_id).await;
+        // A category that is not shared passes nothing on.
+        category(&app, &ben, &[soup]).await;
+
+        let expected = json!({ "categories": [
+            { "ownerId": anna_id, "addedBy": ben_id, "role": "editor", "personCount": 3 }
+        ] });
+        for token in [&cook, &ben, &anna] {
+            assert_eq!(ok(&app, token, "GET", &path, None).await, expected);
+        }
+        for token in [&carl, &dora] {
+            let (status, _) = call(&app, token, "GET", &path, None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        // Taking Ben's access ends it.
+        let body = json!({ "userIds": [] });
+        ok(&app, &cook, "PUT", &editors, Some(body)).await;
+        assert_eq!(ok(&app, &cook, "GET", &path, None).await, none);
+        assert_eq!(role(&app, &anna, soup).await, None);
+    }
+
+    /// Categories the new owner never sorted come last, in a fixed order; a
+    /// transfer does not move one of them.
+    #[tokio::test]
+    async fn transfer_of_an_unsorted_category_keeps_its_place() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let mut shared = Vec::new();
+        for _ in 0..3 {
+            let c = category(&app, &anna, &[]).await;
+            share(&app, &anna, c, ("members", ben_id), "editor").await;
+            shared.push(c);
+        }
+        let ids = |list: Vec<Value>| -> Vec<Value> {
+            list.into_iter().map(|c| c["id"].clone()).collect()
+        };
+        let before = ids(categories(&app, &ben).await);
+        let path = format!("/categories/{}/owner", shared[1]);
+        let body = json!({ "userId": ben_id });
+        ok(&app, &anna, "PUT", &path, Some(body)).await;
+        assert_eq!(ids(categories(&app, &ben).await), before);
+    }
+
+    /// Runs `sql` in a transaction that `request` finds open, i.e. it has to
+    /// wait for it wherever they meet; then `rest`, and commits.
+    async fn overtaken_by<T: Send + 'static>(
+        state: &AppState,
+        sql: &str,
+        rest: &str,
+        request: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> T {
+        use diesel_async::SimpleAsyncConnection;
+        let mut conn = state.pool.get().await.unwrap();
+        conn.batch_execute(&format!("BEGIN; {sql}")).await.unwrap();
+        let request = tokio::spawn(request);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!request.is_finished(), "did not wait");
+        conn.batch_execute(&format!("{rest}; COMMIT"))
+            .await
+            .unwrap();
+        request.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn sorting_during_a_transfer_leaves_the_new_owner_alone() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, anna_id) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let c = category(&app, &anna, &[]).await;
+        let other = category(&app, &anna, &[]).await;
+        let transfer = format!(
+            "UPDATE user_categories SET user_id = {ben_id}, sort_order = 7 WHERE id = {c};
+             INSERT INTO user_category_members (category_id, user_id, role)
+             VALUES ({c}, {anna_id}, 'editor')"
+        );
+        let request = {
+            let (app, anna) = (app.clone(), anna.clone());
+            async move {
+                let body = json!({ "categoryIds": [other, c] });
+                ok(&app, &anna, "PUT", "/categories/order", Some(body)).await
+            }
+        };
+        let answer = overtaken_by(&state, &transfer, "SELECT 1", request).await;
+        assert_eq!(answer["data"], json!([{ "id": other, "order": 0 }]));
+        let bens = seen_category(&app, &ben, c).await.unwrap();
+        assert_eq!(bens["order"], 7);
+    }
+
+    /// Two additions at once cannot both take the last place.
+    #[tokio::test]
+    async fn the_limit_holds_for_parallel_additions() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let (_, ben_id) = user(&app, "Ben").await;
+        let (_, carl_id) = user(&app, "Carl").await;
+        let c = category(&app, &anna, &[]).await;
+        exec_sql(
+            &state,
+            &format!(
+                "INSERT INTO users (name, email, password_hash)
+                 SELECT 'U' || g, 'u' || g || '@example.com', 'x' FROM generate_series(1, 99) g;
+                 INSERT INTO user_category_members (category_id, user_id, role)
+                 SELECT {c}, id, 'viewer' FROM users WHERE email LIKE 'u%@example.com'"
+            ),
+        )
+        .await;
+        // The first one is inserted but not committed when the second counts.
+        let first = format!(
+            "SELECT id FROM user_categories WHERE id = {c} FOR NO KEY UPDATE;
+             INSERT INTO user_category_members (category_id, user_id, role)
+             VALUES ({c}, {ben_id}, 'viewer')"
+        );
+        let request = {
+            let app = app.clone();
+            async move {
+                let path = format!("/categories/{c}/members/{carl_id}");
+                let body = json!({ "role": "viewer" });
+                call(&app, &anna, "PUT", &path, Some(body)).await.0
+            }
+        };
+        let status = overtaken_by(&state, &first, "SELECT 1", request).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    /// Sharing locks the category and then its recipes. Deleting a recipe or a
+    /// group cascades into the category, but must not hold the recipe while it
+    /// waits for the category.
+    #[tokio::test]
+    async fn deleting_does_not_deadlock_with_sharing() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let (_, ben_id) = user(&app, "Ben").await;
+        let soup = recipe(&app, &anna, "Suppe").await;
+        let cake = recipe(&app, &anna, "Kuchen").await;
+        let c = category(&app, &anna, &[soup, cake]).await;
+        let wg = group(&app, &anna, &[]).await;
+        share(&app, &anna, c, ("groups", wg), "viewer").await;
+        let body = json!({ "editors": [], "viewers": [wg] });
+        let path = format!("/recipes/{soup}/groups");
+        ok(&app, &anna, "PUT", &path, Some(body)).await;
+
+        let lock = format!("SELECT id FROM user_categories WHERE id = {c} FOR NO KEY UPDATE");
+        for (path, role) in [
+            (format!("/recipes/{cake}"), "viewer"),
+            (format!("/groups/{wg}"), "editor"),
+        ] {
+            let share = format!(
+                "INSERT INTO user_category_members (category_id, user_id, role)
+                 VALUES ({c}, {ben_id}, '{role}')
+                 ON CONFLICT (category_id, user_id) DO UPDATE SET role = EXCLUDED.role"
+            );
+            let request = {
+                let (app, anna) = (app.clone(), anna.clone());
+                async move { call(&app, &anna, "DELETE", &path, None).await.0 }
+            };
+            let status = overtaken_by(&state, &lock, &share, request).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{role}");
+        }
+        assert_eq!(rows_in(&app, &anna, c).await, json!([soup]));
+    }
+
+    async fn rows_in(app: &axum::Router, token: &str, category: i64) -> Value {
+        seen_category(app, token, category).await.unwrap()["recipes"].clone()
+    }
+
+    // ─── Single recipes (Foodly-FE #884) ────────────────────────────────
+
+    async fn put_recipe(app: &axum::Router, token: &str, c: i64, r: i64) -> (StatusCode, Value) {
+        call(
+            app,
+            token,
+            "PUT",
+            &format!("/categories/{c}/recipes/{r}"),
+            None,
+        )
+        .await
+    }
+
+    async fn delete_recipe(app: &axum::Router, token: &str, c: i64, r: i64) -> StatusCode {
+        let path = format!("/categories/{c}/recipes/{r}");
+        call(app, token, "DELETE", &path, None).await.0
+    }
+
+    /// `(recipe, added_by)` in order, also rows that do not count.
+    async fn rows(state: &AppState, category: i64) -> Vec<(i64, i64)> {
+        use diesel::prelude::*;
+        use diesel_async::RunQueryDsl;
+        use foodly_backend::schema::user_category_recipes::dsl;
+        let mut conn = state.pool.get().await.unwrap();
+        dsl::user_category_recipes
+            .filter(dsl::category_id.eq(category))
+            .order(dsl::position.asc())
+            .select((dsl::recipe_id, dsl::added_by))
+            .load(&mut conn)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn owner_and_editors_add_single_recipes() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, anna_id) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let (carl, carl_id) = user(&app, "Carl").await;
+        let (dora, _) = user(&app, "Dora").await;
+        let soup = recipe(&app, &anna, "Suppe").await;
+        let cake = recipe(&app, &ben, "Kuchen").await;
+        let tea = recipe(&app, &carl, "Tee").await;
+        let c = category(&app, &anna, &[soup]).await;
+        member(&state, c, ben_id, Some("editor")).await;
+        member(&state, c, carl_id, Some("viewer")).await;
+
+        let (status, body) = put_recipe(&app, &ben, c, cake).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["recipes"], json!([soup, cake]));
+        assert_eq!(body["myRecipes"], json!([cake]));
+        assert_eq!(role(&app, &anna, cake).await.as_deref(), Some("editor"));
+        let expected = [(carl, StatusCode::FORBIDDEN), (dora, StatusCode::NOT_FOUND)];
+        for (token, status) in &expected {
+            assert_eq!(put_recipe(&app, token, c, tea).await.0, *status);
+            assert_eq!(delete_recipe(&app, token, c, cake).await, *status);
+        }
+
+        // Already there: nothing changes, not even who added it.
+        let before = (rows(&state, c).await, version(&app, &ben, cake).await);
+        for token in [&anna, &ben] {
+            for r in [soup, cake] {
+                let (status, body) = put_recipe(&app, token, c, r).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+        }
+        let after = (rows(&state, c).await, version(&app, &ben, cake).await);
+        assert_eq!(after, before);
+        assert_eq!(after.0, [(soup, anna_id), (cake, ben_id)]);
+    }
+
+    /// Into someone else's category only with a base role, into the own one
+    /// everything visible.
+    #[tokio::test]
+    async fn editors_add_only_what_they_may_pass_on() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (cook, _) = user(&app, "Cook").await;
+        let (anna, _) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let via_category = recipe(&app, &cook, "Nur Kategorie").await;
+        let viewed = recipe(&app, &cook, "Direkt").await;
+        let grouped = recipe(&app, &cook, "Gruppe").await;
+        let hidden = recipe(&app, &cook, "Fremd").await;
+        let cooks = category(&app, &cook, &[via_category]).await;
+        member(&state, cooks, ben_id, Some("editor")).await;
+        let body = json!({ "userIds": [ben_id] });
+        let path = format!("/recipes/{viewed}/viewers");
+        ok(&app, &cook, "PUT", &path, Some(body)).await;
+        let wg = group(&app, &cook, &[ben_id]).await;
+        let path = format!("/recipes/{grouped}/groups");
+        let body = json!({ "editors": [], "viewers": [wg] });
+        ok(&app, &cook, "PUT", &path, Some(body)).await;
+
+        let c = category(&app, &anna, &[]).await;
+        member(&state, c, ben_id, Some("editor")).await;
+        for r in [viewed, grouped] {
+            assert_eq!(put_recipe(&app, &ben, c, r).await.0, StatusCode::OK);
+        }
+        for r in [via_category, hidden, 999_999] {
+            let (status, body) = put_recipe(&app, &ben, c, r).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(body["error"]["code"], "RECIPE_NOT_SHAREABLE");
+        }
+        let own = category(&app, &ben, &[]).await;
+        let (status, body) = put_recipe(&app, &ben, own, via_category).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["privateRecipes"], json!([via_category]));
+        for r in [hidden, 999_999] {
+            let (status, body) = put_recipe(&app, &ben, own, r).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_ne!(body["error"]["code"], "RECIPE_NOT_SHAREABLE");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_row_that_stopped_counting_is_taken_over() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (cook, _) = user(&app, "Cook").await;
+        let (anna, anna_id) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let (carl, carl_id) = user(&app, "Carl").await;
+        let soup = recipe(&app, &cook, "Suppe").await;
+        let pie = recipe(&app, &cook, "Pastete").await;
+        let editors = format!("/recipes/{soup}/editors");
+        let body = json!({ "userIds": [anna_id, ben_id, carl_id] });
+        ok(&app, &cook, "PUT", &editors, Some(body)).await;
+        let last = recipe(&app, &anna, "Nachtisch").await;
+        let c = category(&app, &anna, &[]).await;
+        for id in [ben_id, carl_id] {
+            member(&state, c, id, Some("editor")).await;
+        }
+        assert_eq!(put_recipe(&app, &ben, c, soup).await.0, StatusCode::OK);
+        assert_eq!(put_recipe(&app, &anna, c, last).await.0, StatusCode::OK);
+
+        // Ben lost his access to the recipe: Carl adds it again, at the end.
+        let body = json!({ "userIds": [anna_id, carl_id] });
+        ok(&app, &cook, "PUT", &editors, Some(body)).await;
+        let category = seen_category(&app, &carl, c).await.unwrap();
+        assert_eq!(category["recipes"], json!([last]));
+        exec_sql(
+            &state,
+            "UPDATE user_category_recipes SET added_at = '2026-01-01Z';
+             UPDATE user_category_members SET added_at = '2026-01-01Z'",
+        )
+        .await;
+        let before = version(&app, &cook, soup).await.0;
+        let (_, body) = put_recipe(&app, &carl, c, soup).await;
+        assert_eq!(body["recipes"], json!([last, soup]));
+        assert!(version(&app, &cook, soup).await.0 > before);
+        // Access through the category starts now, not when Ben added it.
+        member(&state, c, ben_id, Some("viewer")).await;
+        let (_, since) = access(&app, &ben, soup).await.unwrap();
+        assert!(!since.starts_with("2026-01-01"), "{since}");
+        assert_eq!(rows(&state, c).await, [(last, anna_id), (soup, carl_id)]);
+
+        // Carl left: the owner's list with it makes it hers. What she cannot
+        // read stays as it is and is no error.
+        let body = json!({ "userIds": [carl_id] });
+        let path = format!("/recipes/{pie}/viewers");
+        ok(&app, &cook, "PUT", &path, Some(body)).await;
+        assert_eq!(put_recipe(&app, &carl, c, pie).await.0, StatusCode::OK);
+        member(&state, c, carl_id, None).await;
+        set_recipes(&app, &anna, c, &[pie, soup, last]).await;
+        let expected = [(pie, carl_id), (soup, anna_id), (last, anna_id)];
+        assert_eq!(rows(&state, c).await, expected);
+        let category = seen_category(&app, &anna, c).await.unwrap();
+        assert_eq!(category["recipes"], json!([soup, last]));
+        assert_eq!(role(&app, &anna, pie).await, None);
+    }
+
+    #[tokio::test]
+    async fn editors_remove_only_their_own() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (cook, _) = user(&app, "Cook").await;
+        let (anna, anna_id) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let (carl, carl_id) = user(&app, "Carl").await;
+        let soup = recipe(&app, &anna, "Suppe").await;
+        let cake = recipe(&app, &ben, "Kuchen").await;
+        let bread = recipe(&app, &ben, "Brot").await;
+        let tea = recipe(&app, &carl, "Tee").await;
+        // Anna has it only through a category, so nobody else sees it in hers.
+        let private = recipe(&app, &cook, "Privat").await;
+        let cooks = category(&app, &cook, &[private]).await;
+        member(&state, cooks, anna_id, Some("viewer")).await;
+        let c = category(&app, &anna, &[soup, private]).await;
+        for id in [ben_id, carl_id] {
+            member(&state, c, id, Some("editor")).await;
+        }
+        for (token, r) in [(&ben, cake), (&ben, bread), (&carl, tea)] {
+            assert_eq!(put_recipe(&app, token, c, r).await.0, StatusCode::OK);
+        }
+
+        for r in [soup, tea] {
+            assert_eq!(delete_recipe(&app, &ben, c, r).await, StatusCode::FORBIDDEN);
+        }
+        // Not there, or not visible there, look the same.
+        for r in [private, 999_999] {
+            assert_eq!(
+                delete_recipe(&app, &ben, c, r).await,
+                StatusCode::NO_CONTENT
+            );
+        }
+        assert_eq!(rows(&state, c).await.len(), 5);
+        for _ in 0..2 {
+            let status = delete_recipe(&app, &ben, c, cake).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+        }
+        assert_eq!(role(&app, &anna, cake).await, None);
+
+        // As a viewer not even his own.
+        member(&state, c, ben_id, Some("viewer")).await;
+        assert_eq!(
+            delete_recipe(&app, &ben, c, bread).await,
+            StatusCode::FORBIDDEN
+        );
+        for r in [bread, tea, private, soup, 999_999] {
+            assert_eq!(
+                delete_recipe(&app, &anna, c, r).await,
+                StatusCode::NO_CONTENT
+            );
+        }
+        assert_eq!(rows(&state, c).await, []);
+        assert_eq!(role(&app, &ben, bread).await.as_deref(), Some("owner"));
+    }
+
+    /// An older app sends the list it knows.
+    #[tokio::test]
+    async fn the_whole_list_never_removes_what_others_added() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, anna_id) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let mut own = Vec::new();
+        for name in ["Eins", "Zwei", "Drei"] {
+            own.push(recipe(&app, &anna, name).await);
+        }
+        let cake = recipe(&app, &ben, "Kuchen").await;
+        let bread = recipe(&app, &ben, "Brot").await;
+        let c = category(&app, &anna, &own[..2]).await;
+        member(&state, c, ben_id, Some("editor")).await;
+        for r in [cake, bread] {
+            assert_eq!(put_recipe(&app, &ben, c, r).await.0, StatusCode::OK);
+        }
+        let path = format!("/categories/{c}/recipes");
+        let list = json!({ "recipeIds": [own[1]] });
+        let (status, _) = call(&app, &ben, "PUT", &path, Some(list)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // One of her own out, one in, the editor's two unknown to the app.
+        let versions = (
+            version(&app, &anna, own[1]).await.0,
+            version(&app, &ben, cake).await.0,
+        );
+        set_recipes(&app, &anna, c, &[own[2], own[1]]).await;
+        let expected = [
+            (own[2], anna_id),
+            (own[1], anna_id),
+            (cake, ben_id),
+            (bread, ben_id),
+        ];
+        assert_eq!(rows(&state, c).await, expected);
+        // Sorting among her own and his, nothing else changes.
+        set_recipes(&app, &anna, c, &[bread, own[1], cake, own[2]]).await;
+        let expected = [
+            (bread, ben_id),
+            (own[1], anna_id),
+            (cake, ben_id),
+            (own[2], anna_id),
+        ];
+        assert_eq!(rows(&state, c).await, expected);
+        let after = (
+            version(&app, &anna, own[1]).await.0,
+            version(&app, &ben, cake).await.0,
+        );
+        assert_eq!(after, versions);
+
+        // A new one without access is refused as a whole.
+        let hidden = recipe(&app, &ben, "Geheim").await;
+        for list in [vec![own[1], hidden], vec![own[1], own[1]]] {
+            let list = json!({ "recipeIds": list });
+            let (status, _) = call(&app, &anna, "PUT", &path, Some(list)).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        assert_eq!(rows(&state, c).await, expected);
+    }
+
+    /// A recipe the owner added and can no longer read stays sortable.
+    #[tokio::test]
+    async fn the_list_may_keep_recipes_without_access() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (cook, _) = user(&app, "Cook").await;
+        let (anna, anna_id) = user(&app, "Anna").await;
+        let soup = recipe(&app, &cook, "Suppe").await;
+        let own = recipe(&app, &anna, "Eigenes").await;
+        let viewers = format!("/recipes/{soup}/viewers");
+        let body = json!({ "userIds": [anna_id] });
+        ok(&app, &cook, "PUT", &viewers, Some(body)).await;
+        let c = category(&app, &anna, &[soup, own]).await;
+        let body = json!({ "userIds": [] });
+        ok(&app, &cook, "PUT", &viewers, Some(body)).await;
+        set_recipes(&app, &anna, c, &[own, soup]).await;
+        assert_eq!(rows(&state, c).await, [(own, anna_id), (soup, anna_id)]);
+    }
+
+    /// What only the owner sees there does not keep an editor from adding it.
+    #[tokio::test]
+    async fn an_editor_makes_a_private_recipe_visible() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (cook, _) = user(&app, "Cook").await;
+        let (anna, anna_id) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let (carl, carl_id) = user(&app, "Carl").await;
+        let private = recipe(&app, &cook, "Privat").await;
+        let own = recipe(&app, &anna, "Eigenes").await;
+        let cooks = category(&app, &cook, &[private]).await;
+        member(&state, cooks, anna_id, Some("viewer")).await;
+        let body = json!({ "userIds": [ben_id] });
+        let path = format!("/recipes/{private}/viewers");
+        ok(&app, &cook, "PUT", &path, Some(body)).await;
+        let c = category(&app, &anna, &[private, own]).await;
+        share(&app, &anna, c, ("members", ben_id), "editor").await;
+        share(&app, &anna, c, ("members", carl_id), "viewer").await;
+        let link = public_link(&app, &anna, c).await;
+        for token in [&ben, &carl] {
+            assert_eq!(rows_in(&app, token, c).await, json!([own]));
+        }
+
+        let (status, body) = put_recipe(&app, &ben, c, private).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["recipes"], json!([private, own]));
+        assert_eq!(rows(&state, c).await, [(private, ben_id), (own, anna_id)]);
+        let annas = seen_category(&app, &anna, c).await.unwrap();
+        assert_eq!(annas["privateRecipes"], json!([]));
+        assert_eq!(rows_in(&app, &carl, c).await, json!([private, own]));
+        assert_eq!(role(&app, &carl, private).await.as_deref(), Some("viewer"));
+        // Ben may only view it, so it stays out of public links.
+        assert_eq!(shown(&app, &link).await, [own]);
+
+        // Now it is his: it goes when he removes it, and when he leaves.
+        for leaves in [false, true] {
+            if leaves {
+                // Anna's again, for her only, until Ben adds it once more.
+                let (_, body) = put_recipe(&app, &anna, c, private).await;
+                assert_eq!(body["privateRecipes"], json!([private]));
+                assert_eq!(rows_in(&app, &carl, c).await, json!([own]));
+                let (status, _) = put_recipe(&app, &ben, c, private).await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(rows_in(&app, &carl, c).await, json!([own, private]));
+                let path = format!("/categories/{c}/members/me");
+                ok(&app, &ben, "DELETE", &path, None).await;
+            } else {
+                let status = delete_recipe(&app, &ben, c, private).await;
+                assert_eq!(status, StatusCode::NO_CONTENT);
+            }
+            let annas = seen_category(&app, &anna, c).await.unwrap();
+            assert_eq!(annas["recipes"], json!([own]));
+            assert_eq!(annas["privateRecipes"], json!([]));
+            assert_eq!(rows_in(&app, &carl, c).await, json!([own]));
+            assert_eq!(role(&app, &carl, private).await, None);
+            // The recipe itself stays, also Anna's other way to it.
+            assert_eq!(role(&app, &cook, private).await.as_deref(), Some("owner"));
+            assert_eq!(role(&app, &anna, private).await.as_deref(), Some("viewer"));
+        }
+    }
+
+    /// The last place, taken by someone whose request has not finished yet.
+    #[tokio::test]
+    async fn the_recipe_limit_holds_for_parallel_additions() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, anna_id) = user(&app, "Anna").await;
+        let c = category(&app, &anna, &[]).await;
+        let last = recipe(&app, &anna, "Letztes").await;
+        let more = recipe(&app, &anna, "Zu viel").await;
+        exec_sql(
+            &state,
+            &format!(
+                "INSERT INTO recipes (name, owner_id) SELECT 'R', {anna_id} FROM generate_series(1, 499);
+                 INSERT INTO user_category_recipes (category_id, recipe_id, position, added_by)
+                 SELECT {c}, id, id, {anna_id} FROM recipes WHERE name = 'R'"
+            ),
+        )
+        .await;
+        let first = format!(
+            "SELECT id FROM user_categories WHERE id = {c} FOR NO KEY UPDATE;
+             INSERT INTO user_category_recipes (category_id, recipe_id, position, added_by)
+             VALUES ({c}, {last}, 9999, {anna_id})"
+        );
+        let request = {
+            let app = app.clone();
+            async move { put_recipe(&app, &anna, c, more).await.0 }
+        };
+        let status = overtaken_by(&state, &first, "SELECT 1", request).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn parallel_adds_all_count_up_to_the_limit() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, anna_id) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let first = recipe(&app, &anna, "Eins").await;
+        let second = recipe(&app, &ben, "Zwei").await;
+        let third = recipe(&app, &anna, "Drei").await;
+        let c = category(&app, &anna, &[third]).await;
+        member(&state, c, ben_id, Some("editor")).await;
+        let (a, b, d) = tokio::join!(
+            put_recipe(&app, &anna, c, first),
+            put_recipe(&app, &ben, c, second),
+            delete_recipe(&app, &anna, c, third),
+        );
+        assert_eq!((a.0, b.0), (StatusCode::OK, StatusCode::OK));
+        assert_eq!(d, StatusCode::NO_CONTENT);
+        let mut now = rows(&state, c).await;
+        now.sort_unstable();
+        assert_eq!(now, [(first, anna_id), (second, ben_id)]);
+
+        exec_sql(
+            &state,
+            &format!(
+                "INSERT INTO recipes (name, owner_id) SELECT 'R', {anna_id} FROM generate_series(1, 498);
+                 INSERT INTO user_category_recipes (category_id, recipe_id, position, added_by)
+                 SELECT {c}, id, 100 + id, {anna_id} FROM recipes WHERE name = 'R'"
+            ),
+        )
+        .await;
+        for (token, r) in [(&anna, third), (&ben, recipe(&app, &ben, "Vier").await)] {
+            let (status, body) = put_recipe(&app, token, c, r).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        }
+        // With the editor's recipe the owner's 500 are one too many.
+        let mine: Vec<i64> = rows(&state, c)
+            .await
+            .into_iter()
+            .filter(|(_, by)| *by == anna_id)
+            .map(|(r, _)| r)
+            .collect();
+        let path = format!("/categories/{c}/recipes");
+        let full = [&mine[..], &[third]].concat();
+        let full = json!({ "recipeIds": full });
+        let (status, _) = call(&app, &anna, "PUT", &path, Some(full)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        // One out, one in still works.
+        let swapped = [&mine[1..], &[third]].concat();
+        set_recipes(&app, &anna, c, &swapped).await;
+        assert_eq!(rows(&state, c).await.len(), 500);
+    }
+
+    // ─── Invite links and public links (Foodly-FE #872) ─────────────────
+
+    async fn create(
+        app: &axum::Router,
+        token: &str,
+        c: i64,
+        kind: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        call(
+            app,
+            token,
+            "POST",
+            &format!("/categories/{c}/{kind}"),
+            Some(body),
+        )
+        .await
+    }
+
+    async fn invite(app: &axum::Router, owner: &str, c: i64, body: Value) -> Value {
+        let (status, link) = create(app, owner, c, "invites", body).await;
+        assert_eq!(status, StatusCode::CREATED, "{link}");
+        link
+    }
+
+    async fn public_link(app: &axum::Router, owner: &str, c: i64) -> Value {
+        let (status, link) = create(app, owner, c, "public-links", json!({})).await;
+        assert_eq!(status, StatusCode::CREATED, "{link}");
+        link
+    }
+
+    async fn accept(app: &axum::Router, token: &str, link: &Value) -> (StatusCode, Value) {
+        let path = format!("/invites/{}/accept", link["token"].as_str().unwrap());
+        call(app, token, "POST", &path, None).await
+    }
+
+    /// Without authentication.
+    async fn public(app: &axum::Router, link: &Value, rest: &str) -> (StatusCode, Value) {
+        let token = link["token"].as_str().unwrap();
+        let path = format!("/api/v1/public/categories/{token}{rest}");
+        send_json(app, "GET", &path, None, None).await
+    }
+
+    async fn shown(app: &axum::Router, link: &Value) -> Vec<i64> {
+        let (status, body) = public(app, link, "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let list = body["recipes"].as_array().unwrap().iter();
+        list.map(|r| r["id"].as_i64().unwrap()).collect()
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_manages_links() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, anna_id) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let (carl, _) = user(&app, "Carl").await;
+        let c = category(&app, &anna, &[]).await;
+        let other = category(&app, &anna, &[]).await;
+        share(&app, &anna, c, ("members", ben_id), "editor").await;
+
+        for (kind, body) in [
+            ("invites", json!({ "role": "viewer" })),
+            ("public-links", json!({})),
+        ] {
+            let mut created = Vec::new();
+            for _ in 0..20 {
+                let (status, link) = create(&app, &anna, c, kind, body.clone()).await;
+                assert_eq!(status, StatusCode::CREATED, "{link}");
+                assert_eq!(link["createdBy"], anna_id);
+                created.insert(0, link);
+            }
+            let (status, answer) = create(&app, &anna, c, kind, body.clone()).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            let message = answer["error"]["message"].as_str().unwrap();
+            assert!(message.starts_with("a category has"), "{message}");
+            let (status, _) = create(&app, &anna, other, kind, body.clone()).await;
+            assert_eq!(status, StatusCode::CREATED);
+
+            let path = format!("/categories/{c}/{kind}");
+            let list = ok(&app, &anna, "GET", &path, None).await;
+            assert_eq!(list["data"], json!(created));
+            let first = format!("{path}/{}", created[0]["id"]);
+            for (token, expected) in [
+                (&ben, StatusCode::FORBIDDEN),
+                (&carl, StatusCode::NOT_FOUND),
+            ] {
+                let statuses = [
+                    call(&app, token, "GET", &path, None).await.0,
+                    create(&app, token, c, kind, body.clone()).await.0,
+                    call(&app, token, "DELETE", &first, None).await.0,
+                ];
+                assert_eq!(statuses, [expected; 3], "{kind}");
+            }
+            // Only through its own category; twice is fine.
+            let foreign = format!("/categories/{other}/{kind}/{}", created[0]["id"]);
+            let (status, _) = call(&app, &anna, "DELETE", &foreign, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            for _ in 0..2 {
+                ok(&app, &anna, "DELETE", &first, None).await;
+            }
+            let list = ok(&app, &anna, "GET", &path, None).await;
+            assert_eq!(list["data"], json!(created[1..]));
+        }
+        let past = json!({ "role": "viewer", "expiresAt": "2020-01-01T00:00:00Z" });
+        for (kind, body, expected) in [
+            ("invites", past.clone(), StatusCode::BAD_REQUEST),
+            ("public-links", past, StatusCode::BAD_REQUEST),
+            (
+                "invites",
+                json!({ "role": "owner" }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "invites",
+                json!({ "role": "viewer", "maxUses": 0 }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ] {
+            let (status, _) = create(&app, &anna, other, kind, body).await;
+            assert_eq!(status, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn accepting_an_invite_to_a_category() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let (carl, carl_id) = user(&app, "Carl").await;
+        let (dora, _) = user(&app, "Dora").await;
+        let soup = recipe(&app, &anna, "Suppe").await;
+        let c = category(&app, &anna, &[soup]).await;
+        let viewer = invite(&app, &anna, c, json!({ "role": "viewer", "maxUses": 1 })).await;
+        let editor = invite(&app, &anna, c, json!({ "role": "editor" })).await;
+        let answer = |role: &str, changed: bool| json!({ "kind": "category", "id": c, "role": role, "changed": changed });
+
+        let own = accept(&app, &anna, &editor).await;
+        assert_eq!(own, (StatusCode::OK, answer("owner", false)));
+        let first = accept(&app, &ben, &viewer).await;
+        assert_eq!(first, (StatusCode::OK, answer("viewer", true)));
+        assert_eq!(role(&app, &ben, soup).await.as_deref(), Some("viewer"));
+        // Again, also though it is used up.
+        let again = accept(&app, &ben, &viewer).await;
+        assert_eq!(again, (StatusCode::OK, answer("viewer", false)));
+        let (status, body) = accept(&app, &dora, &viewer).await;
+        assert_eq!(status, StatusCode::GONE);
+        assert_eq!(body["error"]["code"], "INVITE_USED_UP");
+
+        // Up to editor, with the date from before; never down again.
+        let members = format!("/categories/{c}/members");
+        let before = ok(&app, &anna, "GET", &members, None).await;
+        let up = accept(&app, &ben, &editor).await;
+        assert_eq!(up, (StatusCode::OK, answer("editor", true)));
+        let after = ok(&app, &anna, "GET", &members, None).await;
+        assert_eq!(after["members"][0]["role"], "editor");
+        assert_eq!(
+            after["members"][0]["addedAt"],
+            before["members"][0]["addedAt"]
+        );
+        let down = accept(&app, &ben, &viewer).await;
+        assert_eq!(down, (StatusCode::OK, answer("editor", false)));
+
+        // Through a group: the same or a higher role changes nothing.
+        let wg = group(&app, &anna, &[carl_id]).await;
+        share(&app, &anna, c, ("groups", wg), "editor").await;
+        let via_group = accept(&app, &carl, &editor).await;
+        assert_eq!(via_group, (StatusCode::OK, answer("editor", false)));
+        share(&app, &anna, c, ("groups", wg), "viewer").await;
+        let direct = accept(&app, &carl, &editor).await;
+        assert_eq!(direct, (StatusCode::OK, answer("editor", true)));
+
+        let list = ok(
+            &app,
+            &anna,
+            "GET",
+            &format!("/categories/{c}/invites"),
+            None,
+        )
+        .await;
+        let uses: Vec<_> = list["data"].as_array().unwrap().iter().collect();
+        assert_eq!((&uses[0]["uses"], &uses[1]["uses"]), (&json!(2), &json!(1)));
+
+        // Removed: the same link does not let him back in.
+        share(&app, &anna, c, ("members", ben_id), "viewer").await;
+        let path = format!("{members}/{ben_id}");
+        ok(&app, &anna, "DELETE", &path, None).await;
+        let (status, body) = accept(&app, &ben, &editor).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "INVITE_ALREADY_USED");
+
+        // Expired and revoked, also for participants; roles stay.
+        let path = format!("/categories/{c}/invites/{}", editor["id"]);
+        ok(&app, &anna, "DELETE", &path, None).await;
+        exec_sql(
+            &state,
+            &format!(
+                "UPDATE share_invites SET expires_at = now() - interval '1 s' WHERE id = {}",
+                viewer["id"]
+            ),
+        )
+        .await;
+        for link in [&editor, &viewer] {
+            let (status, body) = accept(&app, &carl, link).await;
+            assert_eq!(status, StatusCode::GONE);
+            assert_eq!(body["error"]["code"], "LINK_GONE");
+        }
+        assert_eq!(role(&app, &carl, soup).await.as_deref(), Some("editor"));
+        let unknown = json!({ "token": "nope" });
+        assert_eq!(accept(&app, &carl, &unknown).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_full_category_refuses_an_invite_without_counting() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let (ben, _) = user(&app, "Ben").await;
+        let c = category(&app, &anna, &[]).await;
+        let link = invite(&app, &anna, c, json!({ "role": "viewer" })).await;
+        exec_sql(
+            &state,
+            &format!(
+                "INSERT INTO users (name, email, password_hash)
+                 SELECT 'U' || g, 'u' || g || '@example.com', 'x' FROM generate_series(1, 100) g;
+                 INSERT INTO user_category_members (category_id, user_id, role)
+                 SELECT {c}, id, 'viewer' FROM users WHERE email LIKE 'u%@example.com'"
+            ),
+        )
+        .await;
+        let (status, body) = accept(&app, &ben, &link).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "CONFLICT");
+        let list = ok(
+            &app,
+            &anna,
+            "GET",
+            &format!("/categories/{c}/invites"),
+            None,
+        )
+        .await;
+        assert_eq!(list["data"][0]["uses"], 0);
+    }
+
+    /// Anna's category with a recipe only she sees there, one of an editor who
+    /// may only view it, and one of hers.
+    #[tokio::test]
+    async fn links_show_what_the_people_behind_them_may_pass_on() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (cook, _) = user(&app, "Cook").await;
+        let (anna, anna_id) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let (dora, _) = user(&app, "Dora").await;
+        let private = recipe(&app, &cook, "Privat").await;
+        let cooks = category(&app, &cook, &[private]).await;
+        share(&app, &cook, cooks, ("members", anna_id), "viewer").await;
+        let viewed = recipe(&app, &cook, "Nur ansehen").await;
+        let edited = recipe(&app, &cook, "Bearbeiten").await;
+        let ben_only = json!({ "userIds": [ben_id] });
+        for (r, list) in [(viewed, "viewers"), (edited, "editors")] {
+            let path = format!("/recipes/{r}/{list}");
+            ok(&app, &cook, "PUT", &path, Some(ben_only.clone())).await;
+        }
+        let soup = recipe(&app, &anna, "Suppe").await;
+        exec_sql(
+            &state,
+            &format!(
+                "INSERT INTO tags (id) VALUES ('Zuerst'), ('Danach') ON CONFLICT DO NOTHING;
+                 INSERT INTO recipe_tags (recipe_id, tag_id, position)
+                 VALUES ({soup}, 'Zuerst', 0), ({soup}, 'Danach', 1);
+                 INSERT INTO images (hash, name, owner_id) VALUES ('abc', 'Bild', {anna_id});
+                 UPDATE recipes SET work_minutes = 10, overall_minutes = 30, time_display = 'kurz',
+                        main_image_id = (SELECT id FROM images WHERE hash = 'abc')
+                 WHERE id = {soup}"
+            ),
+        )
+        .await;
+        let c = category(&app, &anna, &[soup, private]).await;
+        share(&app, &anna, c, ("members", ben_id), "editor").await;
+        for r in [viewed, edited] {
+            added(&state, c, r, ben_id).await;
+        }
+
+        // The preview counts what a new participant sees.
+        let link = invite(&app, &anna, c, json!({ "role": "editor" })).await;
+        let path = format!("/api/v1/public/invites/{}", link["token"].as_str().unwrap());
+        let (_, preview) = send_json(&app, "GET", &path, None, None).await;
+        let expected = json!({
+            "kind": "category", "title": "Backen", "image": null, "recipeCount": 3,
+            "role": "editor", "inviter": { "displayName": "Anna" }, "expiresAt": null
+        });
+        assert_eq!(preview, expected);
+        accept(&app, &dora, &link).await;
+        let doras = seen_category(&app, &dora, c).await.unwrap();
+        assert_eq!(doras["recipes"].as_array().unwrap().len(), 3);
+
+        // Public: only what the person who added it may edit.
+        let link = public_link(&app, &anna, c).await;
+        let (status, body) = public(&app, &link, "").await;
+        assert_eq!(status, StatusCode::OK);
+        let detail = ok(&app, &anna, "GET", &format!("/recipes/{soup}"), None).await;
+        let mut keys: Vec<_> = body.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        let expected = [
+            "color",
+            "colorDark",
+            "colorLight",
+            "name",
+            "owner",
+            "recipes",
+        ];
+        assert_eq!(keys, expected);
+        assert_eq!(body["owner"], json!({ "displayName": "Anna" }));
+        assert_eq!(detail["tags"], json!(["Zuerst", "Danach"]));
+        assert_eq!(detail["mainImage"]["hash"], "abc");
+        let expected = json!({
+            "id": soup, "name": "Suppe", "tags": detail["tags"], "time": "kurz",
+            "workMinutes": 10, "overallMinutes": 30, "mainImage": detail["mainImage"]
+        });
+        assert_eq!(body["recipes"][0], expected);
+        assert_eq!(shown(&app, &link).await, [soup, edited]);
+
+        // A recipe opens like through its own link, the others are not there.
+        let own_link = ok(
+            &app,
+            &anna,
+            "POST",
+            &format!("/recipes/{soup}/public-links"),
+            Some(json!({})),
+        )
+        .await;
+        let path = format!(
+            "/api/v1/public/recipes/{}",
+            own_link["token"].as_str().unwrap()
+        );
+        let direct = send_json(&app, "GET", &path, None, None).await;
+        assert_eq!(
+            public(&app, &link, &format!("/recipes/{soup}")).await,
+            direct
+        );
+        for r in [private, viewed, 999_999] {
+            let (status, _) = public(&app, &link, &format!("/recipes/{r}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            let body = json!({ "categoryToken": link["token"], "recipeId": r });
+            let (status, _) =
+                call(&app, &dora, "POST", "/recipes/from-public-link", Some(body)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+
+        // Ben may only view it from now on, then again edit it, then leaves.
+        let path = format!("/recipes/{edited}/viewers");
+        ok(&app, &cook, "PUT", &path, Some(ben_only.clone())).await;
+        assert_eq!(shown(&app, &link).await, [soup]);
+        let path = format!("/recipes/{edited}/editors");
+        ok(&app, &cook, "PUT", &path, Some(ben_only)).await;
+        assert_eq!(shown(&app, &link).await, [soup, edited]);
+        let path = format!("/categories/{c}/members/me");
+        ok(&app, &ben, "DELETE", &path, None).await;
+        assert_eq!(shown(&app, &link).await, [soup]);
+    }
+
+    /// Editor of the recipe and part of the category only through groups.
+    #[tokio::test]
+    async fn public_link_counts_roles_through_groups() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (cook, _) = user(&app, "Cook").await;
+        let (anna, _) = user(&app, "Anna").await;
+        let (_, ben_id) = user(&app, "Ben").await;
+        let r = recipe(&app, &cook, "Gruppe").await;
+        let kitchen = group(&app, &cook, &[ben_id]).await;
+        let family = group(&app, &anna, &[ben_id]).await;
+        let groups = format!("/recipes/{r}/groups");
+        let body = json!({ "editors": [kitchen], "viewers": [] });
+        ok(&app, &cook, "PUT", &groups, Some(body)).await;
+        let c = category(&app, &anna, &[]).await;
+        share(&app, &anna, c, ("groups", family), "editor").await;
+        added(&state, c, r, ben_id).await;
+        let link = public_link(&app, &anna, c).await;
+        assert_eq!(shown(&app, &link).await, [r]);
+
+        let body = json!({ "editors": [], "viewers": [kitchen] });
+        ok(&app, &cook, "PUT", &groups, Some(body)).await;
+        assert_eq!(shown(&app, &link).await, [0; 0]);
+        let body = json!({ "editors": [kitchen], "viewers": [] });
+        ok(&app, &cook, "PUT", &groups, Some(body)).await;
+        assert_eq!(shown(&app, &link).await, [r]);
+        set_members(&app, &anna, family, &[]).await;
+        assert_eq!(shown(&app, &link).await, [0; 0]);
+    }
+
+    #[tokio::test]
+    async fn the_limit_holds_for_an_invite_accepted_meanwhile() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let (_, ben_id) = user(&app, "Ben").await;
+        let (carl, _) = user(&app, "Carl").await;
+        let c = category(&app, &anna, &[]).await;
+        let link = invite(&app, &anna, c, json!({ "role": "viewer" })).await;
+        exec_sql(
+            &state,
+            &format!(
+                "INSERT INTO users (name, email, password_hash)
+                 SELECT 'U' || g, 'u' || g || '@example.com', 'x' FROM generate_series(1, 99) g;
+                 INSERT INTO user_category_members (category_id, user_id, role)
+                 SELECT {c}, id, 'viewer' FROM users WHERE email LIKE 'u%@example.com'"
+            ),
+        )
+        .await;
+        let first = format!(
+            "SELECT id FROM user_categories WHERE id = {c} FOR NO KEY UPDATE;
+             INSERT INTO user_category_members (category_id, user_id, role)
+             VALUES ({c}, {ben_id}, 'viewer')"
+        );
+        let request = {
+            let app = app.clone();
+            async move { accept(&app, &carl, &link).await.0 }
+        };
+        let status = overtaken_by(&state, &first, "SELECT 1", request).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn saving_a_recipe_from_a_public_category() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let soup = recipe(&app, &anna, "Suppe").await;
+        let c = category(&app, &anna, &[soup]).await;
+        let link = public_link(&app, &anna, c).await;
+        let save = async |body: Value| {
+            call(&app, &ben, "POST", "/recipes/from-public-link", Some(body)).await
+        };
+        let body = json!({ "categoryToken": link["token"], "recipeId": soup });
+        let (status, copy) = save(body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{copy}");
+        assert_eq!(copy["owner"], ben_id);
+        assert_eq!(copy["name"], "Suppe");
+        assert_eq!(role(&app, &ben, soup).await, None);
+
+        let recipe_token = json!("abc");
+        for wrong in [
+            json!({}),
+            json!({ "categoryToken": link["token"] }),
+            json!({ "recipeId": soup }),
+            json!({ "recipeToken": recipe_token, "recipeId": soup }),
+            json!({ "recipeToken": recipe_token, "categoryToken": link["token"], "recipeId": soup }),
+        ] {
+            let (status, answer) = save(wrong).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        }
+        let path = format!("/categories/{c}/public-links/{}", link["id"]);
+        ok(&app, &anna, "DELETE", &path, None).await;
+        let (status, answer) = save(body).await;
+        assert_eq!(status, StatusCode::GONE);
+        assert_eq!(answer["error"]["code"], "LINK_GONE");
+    }
+
+    #[tokio::test]
+    async fn everyone_in_the_category_learns_of_a_public_link() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let c = category(&app, &anna, &[]).await;
+        let own = category(&app, &anna, &[]).await;
+        share(&app, &anna, c, ("members", ben_id), "viewer").await;
+        let has = async |category: i64| {
+            let mut has = Vec::new();
+            for token in [&anna, &ben] {
+                if let Some(c) = seen_category(&app, token, category).await {
+                    has.push(c["hasPublicLink"].as_bool().unwrap());
+                }
+            }
+            has
+        };
+        assert_eq!(has(c).await, [false, false]);
+        // An invite is not public.
+        invite(&app, &anna, c, json!({ "role": "viewer" })).await;
+        assert_eq!(has(c).await, [false, false]);
+        let first = public_link(&app, &anna, c).await;
+        let second = public_link(&app, &anna, c).await;
+        assert_eq!(has(c).await, [true, true]);
+        assert_eq!(has(own).await, [false]);
+
+        let path = format!("/categories/{c}/public-links/{}", first["id"]);
+        ok(&app, &anna, "DELETE", &path, None).await;
+        assert_eq!(has(c).await, [true, true]);
+        let expire = format!(
+            "UPDATE category_public_links SET expires_at = now() WHERE id = {}",
+            second["id"]
+        );
+        exec_sql(&state, &expire).await;
+        assert_eq!(has(c).await, [false, false]);
+        for link in [&first, &second] {
+            for rest in ["", "/recipes/1"] {
+                let (status, body) = public(&app, link, rest).await;
+                assert_eq!(status, StatusCode::GONE);
+                assert_eq!(body["error"]["code"], "LINK_GONE");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn links_stay_with_the_category() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let (carl, _) = user(&app, "Carl").await;
+        let soup = recipe(&app, &anna, "Suppe").await;
+        let c = category(&app, &anna, &[soup]).await;
+        share(&app, &anna, c, ("members", ben_id), "editor").await;
+        let invited = invite(&app, &anna, c, json!({ "role": "viewer" })).await;
+        let link = public_link(&app, &anna, c).await;
+        let path = format!("/categories/{c}/owner");
+        let body = json!({ "userId": ben_id });
+        ok(&app, &anna, "PUT", &path, Some(body)).await;
+
+        let (_, body) = public(&app, &link, "").await;
+        assert_eq!(body["owner"]["displayName"], "Ben");
+        assert_eq!(shown(&app, &link).await, [soup]);
+        assert_eq!(accept(&app, &carl, &invited).await.0, StatusCode::OK);
+        for (kind, link) in [("invites", &invited), ("public-links", &link)] {
+            let path = format!("/categories/{c}/{kind}");
+            let (status, _) = call(&app, &anna, "GET", &path, None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            let list = ok(&app, &ben, "GET", &path, None).await;
+            assert_eq!(list["data"][0]["id"], link["id"]);
+            ok(
+                &app,
+                &ben,
+                "DELETE",
+                &format!("{path}/{}", link["id"]),
+                None,
+            )
+            .await;
+        }
+        assert_eq!(public(&app, &link, "").await.0, StatusCode::GONE);
+
+        let link = public_link(&app, &ben, c).await;
+        ok(&app, &ben, "DELETE", &format!("/categories/{c}"), None).await;
+        assert_eq!(public(&app, &link, "").await.0, StatusCode::NOT_FOUND);
+    }
+}
+
 mod delta_sync {
     use super::*;
     use serde_json::json;
@@ -13442,6 +15980,970 @@ mod meal_plan {
         ))
         .await
         .unwrap();
+    }
+
+    async fn slots(app: &axum::Router, token: &str, group: Option<i64>) -> Vec<Value> {
+        let (status, body) = call(app, token, "GET", "/meal-plan/slots", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let all = body["data"].as_array().unwrap().iter();
+        all.filter(|s| s["groupId"] == json!(group))
+            .cloned()
+            .collect()
+    }
+
+    fn names(slots: &[Value]) -> Vec<&str> {
+        slots.iter().map(|s| s["name"].as_str().unwrap()).collect()
+    }
+
+    /// A slot of its own at `position`, moving the later ones back.
+    async fn insert_slot(state: &AppState, u_id: i64, name: &str, position: i32) -> i64 {
+        exec_sql(
+            state,
+            &format!(
+                "UPDATE meal_slots SET position = position + 1
+                 WHERE user_id = {u_id} AND position >= {position};
+                 INSERT INTO meal_slots (user_id, name, icon, color, position)
+                 VALUES ({u_id}, '{name}', 'lucide:cookie', '#112233', {position})"
+            ),
+        )
+        .await;
+        meal_slot_id(state, u_id, name).await
+    }
+
+    async fn meal_slot_id(state: &AppState, u_id: i64, name: &str) -> i64 {
+        use diesel::prelude::*;
+        use diesel_async::RunQueryDsl;
+        use foodly_backend::schema::meal_slots;
+        let mut conn = state.pool.get().await.unwrap();
+        meal_slots::table
+            .filter(meal_slots::user_id.eq(u_id))
+            .filter(meal_slots::name.eq(name))
+            .select(meal_slots::id)
+            .first(&mut conn)
+            .await
+            .unwrap()
+    }
+
+    // AC 7 (#841)
+    #[tokio::test]
+    async fn new_users_and_groups_start_with_three_slots() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let (carl, _) = user(&app, "Carl").await;
+        let wg = group(&app, &anna, &[ben_id]).await;
+
+        let own = slots(&app, &anna, None).await;
+        assert_eq!(names(&own), ["Frühstück", "Mittag", "Abend"]);
+        let mut first = own[0].clone();
+        first.as_object_mut().unwrap().remove("id");
+        assert_eq!(
+            first,
+            json!({
+                "groupId": null, "name": "Frühstück", "icon": "lucide:coffee", "color": "#f59e0b",
+                "position": 0, "time": null, "defaultServings": null, "entryCount": 0
+            })
+        );
+        for token in [&anna, &ben] {
+            let of_group = slots(&app, token, Some(wg)).await;
+            assert_eq!(names(&of_group), ["Frühstück", "Mittag", "Abend"]);
+        }
+        assert!(slots(&app, &carl, Some(wg)).await.is_empty());
+        // The personal plan comes first.
+        let (_, all) = call(&app, &anna, "GET", "/meal-plan/slots", None).await;
+        assert_eq!(all["data"].as_array().unwrap().len(), 6);
+        assert!(all["data"][2]["groupId"].is_null());
+        assert_eq!(all["data"][3]["groupId"], wg);
+
+        for date in ["2020-01-01", "2026-12-21"] {
+            add(
+                &app,
+                &anna,
+                json!({ "date": date, "meal": "lunch", "text": "X" }),
+            )
+            .await;
+        }
+        assert_eq!(slots(&app, &anna, None).await[1]["entryCount"], 2);
+    }
+
+    // AC 1 (#841)
+    #[tokio::test]
+    async fn migration_gives_old_plans_their_slots_once() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let wg = group(&app, &anna, &[]).await;
+        for (group_id, meal, text) in [
+            (None, "dinner", "a1"),
+            (None, "breakfast", "f1"),
+            (Some(wg), "lunch", "wg"),
+            (None, "dinner", "a2"),
+            (None, "lunch", "m1"),
+        ] {
+            let (status, _) = add(
+                &app,
+                &anna,
+                json!({ "groupId": group_id, "date": "2026-12-21", "meal": meal, "text": text }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+        }
+        let texts = |list: &Value| -> Vec<String> {
+            let data = list["data"].as_array().unwrap().iter();
+            data.map(|e| e["text"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let query = "from=2026-12-21&to=2026-12-21";
+        let (_, before) = list(&app, &anna, query).await;
+        assert_eq!(texts(&before), ["f1", "wg", "m1", "a1", "a2"]);
+
+        // As it was before the slots.
+        exec_sql(&state, "DELETE FROM meal_slots").await;
+        let (_, old) = list(&app, &anna, query).await;
+        assert!(
+            old["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["slotId"].is_null())
+        );
+        foodly_backend::db::run_migrations(&state.pool)
+            .await
+            .unwrap();
+        let (_, after) = list(&app, &anna, query).await;
+        assert_eq!(texts(&after), texts(&before));
+        let own = slots(&app, &anna, None).await;
+        let of_group = slots(&app, &anna, Some(wg)).await;
+        assert_eq!(names(&own), ["Frühstück", "Mittag", "Abend"]);
+        assert_eq!(names(&of_group), ["Frühstück", "Mittag", "Abend"]);
+        let slot_ids = after["data"].as_array().unwrap().iter();
+        let slot_ids: Vec<_> = slot_ids.map(|e| e["slotId"].clone()).collect();
+        let expected = [&own[0], &of_group[1], &own[1], &own[2], &own[2]].map(|s| s["id"].clone());
+        assert_eq!(slot_ids, expected);
+
+        // A second start keeps a renamed and a deleted slot and an entry without one.
+        exec_sql(
+            &state,
+            &format!(
+                "UPDATE meal_slots SET name = 'Brunch' WHERE id = {};
+                 DELETE FROM meal_slots WHERE id = {}",
+                own[1]["id"], own[2]["id"]
+            ),
+        )
+        .await;
+        let (_, before) = list(&app, &anna, query).await;
+        foodly_backend::db::run_migrations(&state.pool)
+            .await
+            .unwrap();
+        let (_, after) = list(&app, &anna, query).await;
+        assert_eq!(before, after);
+        assert_eq!(
+            names(&slots(&app, &anna, None).await),
+            ["Frühstück", "Brunch"]
+        );
+    }
+
+    // AC 3, 4, 5 (#841)
+    #[tokio::test]
+    async fn meal_and_slot_id_place_an_entry() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, anna_id) = user(&app, "Anna").await;
+        let coffee = insert_slot(&state, anna_id, "Kaffee", 2).await;
+        let own = slots(&app, &anna, None).await;
+        assert_eq!(names(&own), ["Frühstück", "Mittag", "Kaffee", "Abend"]);
+        let (lunch, dinner) = (own[1]["id"].clone(), own[3]["id"].clone());
+        exec_sql(
+            &state,
+            &format!("UPDATE meal_slots SET name = 'Brunch' WHERE id = {lunch}"),
+        )
+        .await;
+        let new = |extra: Value| {
+            let mut body = json!({ "date": "2026-12-21", "text": "X" });
+            let fields = extra.as_object().unwrap().clone();
+            body.as_object_mut().unwrap().extend(fields);
+            add(&app, &anna, body)
+        };
+        let placed = |e: &Value| {
+            (
+                e["slotId"].clone(),
+                e["meal"].clone(),
+                e["position"].clone(),
+            )
+        };
+
+        // The renamed standard slot is still what an old app calls lunch.
+        let (status, old_app) = new(json!({ "meal": "lunch" })).await;
+        assert_eq!(status, StatusCode::CREATED, "{old_app}");
+        assert_eq!(placed(&old_app), (lunch.clone(), json!("lunch"), json!(0)));
+        // An own slot shows as the standard one before it, and counts its own positions.
+        let (_, own_slot) = new(json!({ "slotId": coffee })).await;
+        assert_eq!(placed(&own_slot), (json!(coffee), json!("lunch"), json!(0)));
+        let (_, idea) = new(json!({ "slotId": null })).await;
+        assert_eq!(placed(&idea), (Value::Null, json!("dinner"), json!(0)));
+        let (_, evening) = new(json!({ "slotId": dinner })).await;
+        assert_eq!(
+            placed(&evening),
+            (dinner.clone(), json!("dinner"), json!(0))
+        );
+        // Entries without a slot come last in the day.
+        let query = "from=2026-12-20&to=2026-12-31";
+        let (_, day) = list(&app, &anna, query).await;
+        let expected = [&old_app, &own_slot, &evening, &idea].map(|e| e["id"].as_i64().unwrap());
+        assert_eq!(ids(&day), expected);
+
+        let patch = async |entry: &Value, body: Value| {
+            let path = format!("/meal-plan/entries/{}", entry["id"]);
+            let (status, body) = call(&app, &anna, "PATCH", &path, Some(body)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            placed(&body)
+        };
+        // Only the date: the slot stays.
+        assert_eq!(
+            patch(&own_slot, json!({ "date": "2026-12-22" })).await,
+            (json!(coffee), json!("lunch"), json!(0))
+        );
+        // Out of its slot, with the meal it had; back by meal; again by slot.
+        assert_eq!(
+            patch(&old_app, json!({ "slotId": null })).await,
+            (Value::Null, json!("lunch"), json!(1))
+        );
+        assert_eq!(
+            patch(&old_app, json!({ "meal": "dinner" })).await,
+            (dinner.clone(), json!("dinner"), json!(1))
+        );
+        assert_eq!(
+            patch(&old_app, json!({ "slotId": coffee })).await,
+            (json!(coffee), json!("lunch"), json!(0))
+        );
+        // The slot it is in already: it keeps its place.
+        assert_eq!(
+            patch(&evening, json!({ "slotId": dinner })).await,
+            (dinner.clone(), json!("dinner"), json!(0))
+        );
+
+        // The standard slot is gone: nothing an old app sends gets lost.
+        exec_sql(
+            &state,
+            &format!("DELETE FROM meal_slots WHERE id = {lunch}"),
+        )
+        .await;
+        let (status, homeless) = new(json!({ "meal": "lunch" })).await;
+        assert_eq!(status, StatusCode::CREATED, "{homeless}");
+        assert_eq!(placed(&homeless), (Value::Null, json!("lunch"), json!(1)));
+        assert_eq!(
+            patch(&evening, json!({ "meal": "lunch" })).await,
+            (Value::Null, json!("lunch"), json!(2))
+        );
+    }
+
+    // AC 6 (#841)
+    #[tokio::test]
+    async fn slot_id_errors() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let (ben, _) = user(&app, "Ben").await;
+        let wg = group(&app, &anna, &[]).await;
+        let own = slots(&app, &anna, None).await[0]["id"].clone();
+        let of_group = slots(&app, &anna, Some(wg)).await[0]["id"].clone();
+        let bens = slots(&app, &ben, None).await[0]["id"].clone();
+        let (_, entry) = add(
+            &app,
+            &anna,
+            json!({ "date": "2026-12-21", "slotId": own, "text": "X" }),
+        )
+        .await;
+        let path = format!("/meal-plan/entries/{}", entry["id"]);
+        for (group_id, slot) in [
+            (None, of_group.clone()),
+            (Some(wg), own.clone()),
+            (None, bens),
+            (None, json!(999_999)),
+        ] {
+            let (status, body) = add(
+                &app,
+                &anna,
+                json!({ "groupId": group_id, "date": "2026-12-21", "slotId": slot, "text": "X" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert_eq!(body["error"]["code"], "SLOT_NOT_IN_PLAN");
+        }
+        let body = json!({ "slotId": of_group });
+        let (status, body) = call(&app, &anna, "PATCH", &path, Some(body)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["error"]["code"], "SLOT_NOT_IN_PLAN");
+
+        for slot in [own, Value::Null] {
+            let both =
+                json!({ "date": "2026-12-21", "slotId": slot, "meal": "lunch", "text": "X" });
+            let (status, _) = add(&app, &anna, both).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            let both = json!({ "slotId": slot, "meal": "lunch" });
+            let (status, _) = call(&app, &anna, "PATCH", &path, Some(both)).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        let neither = json!({ "date": "2026-12-21", "text": "X" });
+        let (status, _) = add(&app, &anna, neither).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn copy_keeps_the_slots() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, anna_id) = user(&app, "Anna").await;
+        let snack = insert_slot(&state, anna_id, "Snack", 0).await;
+        for (slot, text) in [
+            (Value::Null, "Idee"),
+            (json!(snack), "Apfel"),
+            (json!(snack), "Nüsse"),
+        ] {
+            let body = json!({ "date": "2026-12-21", "slotId": slot, "text": text });
+            assert_eq!(add(&app, &anna, body).await.0, StatusCode::CREATED);
+        }
+        // Now behind the evening: the copies show that to apps from before the slots.
+        exec_sql(
+            &state,
+            &format!("UPDATE meal_slots SET position = 9 WHERE id = {snack}"),
+        )
+        .await;
+        let body = json!({ "from": "2026-12-21", "to": "2026-12-27", "targetFrom": "2026-12-28" });
+        let (status, copied) = call(&app, &anna, "POST", "/meal-plan/copy", Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{copied}");
+        assert_eq!(copied["data"][0]["meal"], "dinner");
+        let copies: Vec<_> = copied["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e["text"].clone(),
+                    e["slotId"].clone(),
+                    e["position"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            copies,
+            [
+                (json!("Apfel"), json!(snack), json!(0)),
+                (json!("Nüsse"), json!(snack), json!(1)),
+                (json!("Idee"), Value::Null, json!(0)),
+            ]
+        );
+    }
+
+    fn new_slot(name: &str) -> Value {
+        json!({ "name": name, "icon": "lucide:cookie", "color": "#112233" })
+    }
+
+    async fn add_slot(app: &axum::Router, token: &str, body: Value) -> (StatusCode, Value) {
+        call(app, token, "POST", "/meal-plan/slots", Some(body)).await
+    }
+
+    fn assert_code(answer: &(StatusCode, Value), status: StatusCode, code: &str) {
+        assert_eq!(answer.0, status, "{}", answer.1);
+        assert_eq!(answer.1["error"]["code"], code);
+    }
+
+    // AC 1, 2, 5 (#842)
+    #[tokio::test]
+    async fn slots_are_created_and_changed_within_the_rules() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let wg = group(&app, &anna, &[]).await;
+
+        let full = json!({
+            "name": "  Kaffee  ", "icon": "fluent:hot-beverage", "color": "#AABBCC",
+            "time": "15:30", "defaultServings": 2.555
+        });
+        let (status, slot) = add_slot(&app, &anna, full).await;
+        assert_eq!(status, StatusCode::CREATED, "{slot}");
+        assert_eq!(
+            slot,
+            json!({
+                "id": slot["id"], "groupId": null, "name": "Kaffee", "icon": "fluent:hot-beverage",
+                "color": "#aabbcc", "position": 3, "time": "15:30", "defaultServings": 2.56,
+                "entryCount": 0
+            })
+        );
+        let path = format!("/meal-plan/slots/{}", slot["id"]);
+        for (field, value) in [
+            ("name", json!("  ")),
+            ("name", json!("x".repeat(31))),
+            ("icon", json!("coffee")),
+            ("icon", json!("svg:abc")),
+            ("color", json!("red")),
+            ("color", json!("#12345")),
+            ("time", json!("24:00")),
+            ("time", json!("7:30")),
+            ("defaultServings", json!(0)),
+            ("defaultServings", json!(10_000)),
+        ] {
+            let mut body = new_slot("Neu");
+            body[field] = value.clone();
+            let (status, answer) = add_slot(&app, &anna, body).await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{field}: {answer}"
+            );
+            let body = json!({ field: value });
+            let (status, _) = call(&app, &anna, "PATCH", &path, Some(body)).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field}");
+        }
+        let body = json!({ "groupId": wg });
+        let (status, _) = call(&app, &anna, "PATCH", &path, Some(body)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Taken in this plan, whatever the case; free in another one.
+        let taken = add_slot(&app, &anna, new_slot("FRÜHSTÜCK")).await;
+        assert_code(&taken, StatusCode::CONFLICT, "SLOT_NAME_TAKEN");
+        let body = json!({ "name": "mittag" });
+        let taken = call(&app, &anna, "PATCH", &path, Some(body)).await;
+        assert_code(&taken, StatusCode::CONFLICT, "SLOT_NAME_TAKEN");
+        let mut in_group = new_slot("Kaffee");
+        in_group["groupId"] = json!(wg);
+        let (status, _) = add_slot(&app, &anna, in_group).await;
+        assert_eq!(status, StatusCode::CREATED);
+        // Its own name in another spelling is no clash; null clears.
+        let body = json!({ "name": "KAFFEE", "color": "#000000", "icon": "tabler:cup",
+                           "time": null, "defaultServings": null });
+        let (status, changed) = call(&app, &anna, "PATCH", &path, Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{changed}");
+        assert_eq!(changed["name"], "KAFFEE");
+        assert_eq!(changed["color"], "#000000");
+        assert_eq!(changed["icon"], "tabler:cup");
+        assert!(changed["time"].is_null());
+        assert!(changed["defaultServings"].is_null());
+
+        for n in 5..=12 {
+            let (status, _) = add_slot(&app, &anna, new_slot(&format!("Slot {n}"))).await;
+            assert_eq!(status, StatusCode::CREATED);
+        }
+        let full = add_slot(&app, &anna, new_slot("Slot 13")).await;
+        assert_code(&full, StatusCode::CONFLICT, "TOO_MANY_SLOTS");
+    }
+
+    // Q2 and AC 3 (#842)
+    #[tokio::test]
+    async fn a_time_places_a_slot_once_and_the_order_can_be_set() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let wg = group(&app, &anna, &[]).await;
+        let own = slots(&app, &anna, None).await;
+        let order = async || {
+            let all = slots(&app, &anna, None).await;
+            let positions: Vec<_> = all
+                .iter()
+                .map(|s| s["position"].as_i64().unwrap())
+                .collect();
+            assert_eq!(positions, (0..).take(all.len()).collect::<Vec<i64>>());
+            names(&all).join(" ")
+        };
+        let patch = async |slot: &Value, body: Value| {
+            let path = format!("/meal-plan/slots/{}", slot["id"]);
+            let (status, body) = call(&app, &anna, "PATCH", &path, Some(body)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        };
+        patch(&own[2], json!({ "time": "18:00" })).await;
+        let mut coffee = new_slot("Kaffee");
+        coffee["time"] = json!("15:00");
+        let (_, coffee) = add_slot(&app, &anna, coffee).await;
+        assert_eq!(order().await, "Frühstück Mittag Kaffee Abend");
+        patch(&coffee, json!({ "time": "20:00" })).await;
+        assert_eq!(order().await, "Frühstück Mittag Abend Kaffee");
+
+        // By hand; then neither a change without a time nor the same time moves it.
+        let ids = |slots: &[&Value]| slots.iter().map(|s| s["id"].clone()).collect::<Vec<_>>();
+        let put = async |ids: Vec<Value>| {
+            let body = json!({ "ids": ids });
+            call(&app, &anna, "PUT", "/meal-plan/slots/order", Some(body)).await
+        };
+        let (status, body) = put(ids(&[&coffee, &own[2], &own[1], &own[0]])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            names(body["data"].as_array().unwrap()),
+            ["Kaffee", "Abend", "Mittag", "Frühstück"]
+        );
+        patch(&coffee, json!({ "name": "Tee", "time": "20:00" })).await;
+        patch(&coffee, json!({ "time": null })).await;
+        assert_eq!(order().await, "Tee Abend Mittag Frühstück");
+
+        let foreign = slots(&app, &anna, Some(wg)).await[0].clone();
+        for wrong in [
+            vec![],
+            ids(&[&own[0], &own[1], &own[2]]),
+            ids(&[&own[0], &own[1], &own[2], &own[2]]),
+            ids(&[&own[0], &own[1], &own[2], &foreign]),
+            ids(&[&own[0], &own[1], &own[2], &coffee, &foreign]),
+        ] {
+            assert_code(&put(wrong).await, StatusCode::CONFLICT, "SLOTS_CHANGED");
+        }
+        assert_eq!(order().await, "Tee Abend Mittag Frühstück");
+    }
+
+    // AC 4, 5 (#842)
+    #[tokio::test]
+    async fn deleting_a_slot_moves_or_deletes_its_entries() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let wg = group(&app, &anna, &[]).await;
+        let own = slots(&app, &anna, None).await;
+        let of_group = slots(&app, &anna, Some(wg)).await;
+        for (date, meal, text) in [
+            ("2026-12-21", "dinner", "a"),
+            ("2026-12-21", "lunch", "m1"),
+            ("2026-12-21", "lunch", "m2"),
+            ("2026-12-22", "lunch", "m3"),
+            ("2026-12-22", "breakfast", "f"),
+        ] {
+            let body = json!({ "date": date, "meal": meal, "text": text });
+            let (status, entry) = add(&app, &anna, body).await;
+            assert_eq!(status, StatusCode::CREATED);
+            // Out and back in: m1 comes after m2, against the order of the ids.
+            if text == "m2" {
+                let m1 = entry["id"].as_i64().unwrap() - 1;
+                for body in [json!({ "slotId": null }), json!({ "meal": "lunch" })] {
+                    let path = format!("/meal-plan/entries/{m1}");
+                    let (status, _) = call(&app, &anna, "PATCH", &path, Some(body)).await;
+                    assert_eq!(status, StatusCode::OK);
+                }
+            }
+        }
+        let week = async || {
+            let (_, week) = list(&app, &anna, "from=2026-12-21&to=2026-12-27").await;
+            let entries = week["data"].as_array().unwrap().iter();
+            let entries = entries.map(|e| {
+                let text = e["text"].as_str().unwrap();
+                format!("{text} {} {}", e["meal"].as_str().unwrap(), e["position"])
+            });
+            entries.collect::<Vec<_>>()
+        };
+        let delete = async |slot: &Value, query: &str| {
+            let path = format!("/meal-plan/slots/{}{query}", slot["id"]);
+            call(&app, &anna, "DELETE", &path, None).await
+        };
+        let before = week().await;
+        let answer = delete(&own[1], "").await;
+        assert_code(&answer, StatusCode::CONFLICT, "SLOT_NOT_EMPTY");
+        let answer = delete(&own[1], &format!("?moveTo={}", of_group[0]["id"])).await;
+        assert_code(
+            &answer,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "SLOT_NOT_IN_PLAN",
+        );
+        for query in [
+            format!("?moveTo={}", own[1]["id"]),
+            format!("?moveTo={}&entries=delete", own[2]["id"]),
+        ] {
+            let (status, _) = delete(&own[1], &query).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        assert_eq!(week().await, before);
+
+        let (status, _) = delete(&own[1], &format!("?moveTo={}", own[2]["id"])).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            week().await,
+            [
+                "a dinner 0",
+                "m2 dinner 1",
+                "m1 dinner 2",
+                "f breakfast 0",
+                "m3 dinner 0"
+            ]
+        );
+        let (status, _) = delete(&own[1], "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = delete(&own[2], "?entries=delete").await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(week().await, ["f breakfast 0"]);
+        let answer = delete(&own[0], "?entries=delete").await;
+        assert_code(&answer, StatusCode::CONFLICT, "LAST_SLOT");
+        assert_eq!(week().await, ["f breakfast 0"]);
+
+        // An empty one goes without a word on its entries.
+        let (status, _) = delete(&of_group[1], "").await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(slots(&app, &anna, Some(wg)).await.len(), 2);
+    }
+
+    // AC 6 (#842)
+    #[tokio::test]
+    async fn every_person_of_a_group_manages_its_slots() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let (carl, _) = user(&app, "Carl").await;
+        let wg = group(&app, &anna, &[ben_id]).await;
+        let personal = slots(&app, &anna, None).await[0]["id"].clone();
+        for (token, name, allowed) in [
+            (&anna, "Snack", true),
+            (&ben, "Kaffee", true),
+            (&carl, "Tee", false),
+        ] {
+            let expect = |status| {
+                if allowed {
+                    status
+                } else {
+                    StatusCode::NOT_FOUND
+                }
+            };
+            let of_group = slots(&app, &anna, Some(wg)).await;
+            let mut body = new_slot(name);
+            body["groupId"] = json!(wg);
+            let (status, _) = add_slot(&app, token, body).await;
+            assert_eq!(status, expect(StatusCode::CREATED));
+            let mut ids: Vec<_> = slots(&app, &anna, Some(wg)).await;
+            ids.reverse();
+            let ids: Vec<_> = ids.iter().map(|s| s["id"].clone()).collect();
+            let body = json!({ "groupId": wg, "ids": ids });
+            let (status, _) = call(&app, token, "PUT", "/meal-plan/slots/order", Some(body)).await;
+            assert_eq!(status, expect(StatusCode::OK));
+            let path = format!("/meal-plan/slots/{}", of_group[0]["id"]);
+            let body = json!({ "color": "#000000" });
+            let (status, _) = call(&app, token, "PATCH", &path, Some(body)).await;
+            assert_eq!(status, expect(StatusCode::OK));
+            let (status, _) = call(&app, token, "DELETE", &path, None).await;
+            assert_eq!(status, expect(StatusCode::NO_CONTENT));
+        }
+        // A personal plan is nobody else's.
+        let path = format!("/meal-plan/slots/{personal}");
+        for (method, body) in [("PATCH", Some(json!({ "name": "X" }))), ("DELETE", None)] {
+            let (status, _) = call(&app, &ben, method, &path, body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+    }
+
+    #[tokio::test]
+    async fn deleting_planned_entries_while_shopping_for_them_works() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let soup = recipe(&app, &anna, "Suppe", None).await;
+        let body = json!({ "name": "Einkauf" });
+        let (_, list) = call(&app, &anna, "POST", "/shopping-lists", Some(body)).await;
+        let items = format!("/shopping-lists/{}/items", list["id"]);
+        for round in 0..10 {
+            let (_, slot) = add_slot(&app, &anna, new_slot(&format!("Neu {round}"))).await;
+            let mut wanted = Vec::new();
+            for n in 0..8 {
+                let entry = json!({ "date": "2026-12-21", "slotId": slot["id"], "recipeId": soup });
+                let (status, entry) = add(&app, &anna, entry).await;
+                assert_eq!(status, StatusCode::CREATED, "{entry}");
+                wanted.push(json!({
+                    "name": format!("Zutat {n}"), "recipeId": soup, "mealPlanEntryId": entry["id"]
+                }));
+            }
+            let first = Some(json!({ "items": wanted }));
+            let (status, body) = call(&app, &anna, "POST", &items, first).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            wanted.reverse();
+            let whole_slot = format!("/meal-plan/slots/{}?entries=delete", slot["id"]);
+            let path = if round % 2 == 0 {
+                whole_slot.clone()
+            } else {
+                format!("/meal-plan/entries/{}", wanted[0]["mealPlanEntryId"])
+            };
+            let again = Some(json!({ "items": wanted }));
+            let (added, deleted) = tokio::join!(
+                call(&app, &anna, "POST", &items, again),
+                call(&app, &anna, "DELETE", &path, None),
+            );
+            assert_eq!(deleted.0, StatusCode::NO_CONTENT, "{}", deleted.1);
+            // Too late, the entries are gone: said so, no server error.
+            assert!(
+                matches!(added.0, StatusCode::OK | StatusCode::UNPROCESSABLE_ENTITY),
+                "{}",
+                added.1
+            );
+            // A plan has at most 12 slots.
+            if round % 2 == 1 {
+                let (status, _) = call(&app, &anna, "DELETE", &whole_slot, None).await;
+                assert_eq!(status, StatusCode::NO_CONTENT);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn parallel_slot_changes_keep_the_rules() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let same = add_two_slots(&app, &anna, "Kaffee", "kaffee").await;
+        assert_eq!(
+            same.iter().filter(|s| **s == StatusCode::CREATED).count(),
+            1
+        );
+        assert_eq!(
+            same.iter().filter(|s| **s == StatusCode::CONFLICT).count(),
+            1
+        );
+
+        // An entry on its way into a slot that is being emptied is moved along or refused.
+        // It never ends up without a slot.
+        let mut target = slots(&app, &anna, None).await[2]["id"].clone();
+        for round in 0..5 {
+            let (_, next) = add_slot(&app, &anna, new_slot(&format!("Neu {round}"))).await;
+            let new = json!({ "date": "2026-12-21", "slotId": target, "text": "X" });
+            let path = format!("/meal-plan/slots/{target}?moveTo={}", next["id"]);
+            let (one, two, deleted) = tokio::join!(
+                add(&app, &anna, new.clone()),
+                add(&app, &anna, new),
+                call(&app, &anna, "DELETE", &path, None),
+            );
+            assert_eq!(deleted.0, StatusCode::NO_CONTENT, "{}", deleted.1);
+            for answer in [one, two] {
+                if answer.0 != StatusCode::CREATED {
+                    assert_code(
+                        &answer,
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "SLOT_NOT_IN_PLAN",
+                    );
+                }
+            }
+            let (_, day) = list(&app, &anna, "from=2026-12-21&to=2026-12-21").await;
+            for entry in day["data"].as_array().unwrap() {
+                assert_eq!(entry["slotId"], next["id"], "{entry}");
+            }
+            target = next["id"].clone();
+        }
+    }
+
+    async fn add_two_slots(app: &axum::Router, token: &str, a: &str, b: &str) -> [StatusCode; 2] {
+        let (a, b) = tokio::join!(
+            add_slot(app, token, new_slot(a)),
+            add_slot(app, token, new_slot(b))
+        );
+        [a.0, b.0]
+    }
+
+    async fn copy(app: &axum::Router, token: &str, extra: Value) -> (StatusCode, Value) {
+        let mut body =
+            json!({ "from": "2026-12-21", "to": "2026-12-27", "targetFrom": "2026-12-28" });
+        let fields = extra.as_object().unwrap().clone();
+        body.as_object_mut().unwrap().extend(fields);
+        call(app, token, "POST", "/meal-plan/copy", Some(body)).await
+    }
+
+    /// `text date slotId position meal` of each entry.
+    fn places(answer: &Value) -> Vec<(Value, Value, Value, Value, Value)> {
+        let data = answer["data"].as_array().unwrap().iter();
+        let of = |e: &Value, field: &str| e[field].clone();
+        data.map(|e| {
+            (
+                of(e, "text"),
+                of(e, "date"),
+                of(e, "slotId"),
+                of(e, "position"),
+                of(e, "meal"),
+            )
+        })
+        .collect()
+    }
+
+    // AC 2 and the skipping (#843)
+    #[tokio::test]
+    async fn copy_into_another_plan_goes_by_slot_name() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, anna_id) = user(&app, "Anna").await;
+        let (ben, ben_id) = user(&app, "Ben").await;
+        let wg = group(&app, &ben, &[anna_id]).await;
+        let own = slots(&app, &anna, None).await;
+        let of_group = slots(&app, &anna, Some(wg)).await;
+        let path = format!("/meal-plan/slots/{}", of_group[2]["id"]);
+        let body = json!({ "name": "ABEND" });
+        let (status, _) = call(&app, &ben, "PATCH", &path, Some(body)).await;
+        assert_eq!(status, StatusCode::OK);
+        // The first slot of the day, so "breakfast" for apps without slots.
+        let (_, snack) = add_slot(&app, &anna, new_slot("Snack")).await;
+        let mut ids = vec![snack["id"].clone()];
+        ids.extend(own.iter().map(|s| s["id"].clone()));
+        let body = json!({ "ids": ids });
+        let (status, _) = call(&app, &anna, "PUT", "/meal-plan/slots/order", Some(body)).await;
+        assert_eq!(status, StatusCode::OK);
+        let secret = recipe(&app, &anna, "Nur meins", None).await;
+        for (date, slot, content) in [
+            ("2026-12-21", &own[2]["id"], json!({ "text": "a1" })),
+            ("2026-12-21", &own[2]["id"], json!({ "text": "a2" })),
+            ("2026-12-21", &own[2]["id"], json!({ "recipeId": secret })),
+            ("2026-12-23", &snack["id"], json!({ "text": "Apfel" })),
+            ("2026-12-24", &Value::Null, json!({ "text": "Idee" })),
+        ] {
+            let mut body = json!({ "date": date, "slotId": slot });
+            let fields = content.as_object().unwrap().clone();
+            body.as_object_mut().unwrap().extend(fields);
+            assert_eq!(add(&app, &anna, body).await.0, StatusCode::CREATED);
+        }
+        // Already there: the copies come after it.
+        let there = json!({
+            "groupId": wg, "date": "2026-12-28", "slotId": of_group[2]["id"], "text": "da"
+        });
+        assert_eq!(add(&app, &ben, there).await.0, StatusCode::CREATED);
+        let week = "from=2026-12-21&to=2026-12-27";
+        let (_, before) = list(&app, &anna, week).await;
+
+        let (status, copied) = copy(&app, &anna, json!({ "target": { "groupId": wg } })).await;
+        assert_eq!(status, StatusCode::OK, "{copied}");
+        assert_eq!(copied["skipped"], 1);
+        let evening = of_group[2]["id"].clone();
+        assert_eq!(
+            places(&copied),
+            [
+                (
+                    json!("a1"),
+                    json!("2026-12-28"),
+                    evening.clone(),
+                    json!(1),
+                    json!("dinner")
+                ),
+                (
+                    json!("a2"),
+                    json!("2026-12-28"),
+                    evening,
+                    json!(2),
+                    json!("dinner")
+                ),
+                (
+                    json!("Apfel"),
+                    json!("2026-12-30"),
+                    Value::Null,
+                    json!(0),
+                    json!("breakfast")
+                ),
+                (
+                    json!("Idee"),
+                    json!("2026-12-31"),
+                    Value::Null,
+                    json!(0),
+                    json!("dinner")
+                ),
+            ]
+        );
+        for entry in copied["data"].as_array().unwrap() {
+            assert_eq!(entry["groupId"], wg);
+            assert_eq!(entry["createdBy"], anna_id);
+        }
+        assert_eq!(list(&app, &anna, week).await.1, before);
+
+        // Back into the personal plan.
+        let body = json!({
+            "groupId": wg, "from": "2026-12-28", "to": "2026-12-28", "targetFrom": "2027-01-04",
+            "target": { "groupId": null }
+        });
+        let (status, back) = copy(&app, &ben, body).await;
+        assert_eq!(status, StatusCode::OK, "{back}");
+        let bens = slots(&app, &ben, None).await[2]["id"].clone();
+        assert_eq!(back["data"].as_array().unwrap().len(), 3);
+        for entry in back["data"].as_array().unwrap() {
+            assert!(entry["groupId"].is_null());
+            assert_eq!(entry["slotId"], bens);
+            assert_eq!(entry["createdBy"], ben_id);
+        }
+    }
+
+    // AC 3, 4 (#843)
+    #[tokio::test]
+    async fn copy_assignments_come_first_or_nothing_is_copied() {
+        let state = test_state().await;
+        let app = app(state.clone());
+        let (anna, _) = user(&app, "Anna").await;
+        let (ben, _) = user(&app, "Ben").await;
+        let wg = group(&app, &anna, &[]).await;
+        let bens_group = group(&app, &ben, &[]).await;
+        let own = slots(&app, &anna, None).await;
+        let of_group = slots(&app, &anna, Some(wg)).await;
+        let mut entries = Vec::new();
+        for (date, text) in [
+            ("2026-12-21", "e1"),
+            ("2026-12-21", "e2"),
+            ("2026-12-22", "e3"),
+            ("2026-12-28", "daneben"),
+        ] {
+            let body = json!({ "date": date, "meal": "dinner", "text": text });
+            entries.push(add(&app, &anna, body).await.1["id"].clone());
+        }
+        let to_group =
+            |assignments: Value| json!({ "target": { "groupId": wg }, "assignments": assignments });
+        let at = |entry: &Value, date: &str, slot: &Value| json!({ "entryId": entry, "date": date, "slotId": slot });
+        let lunch = &of_group[1]["id"];
+        let fine = at(&entries[0], "2026-12-30", lunch);
+        for (bad, code) in [
+            (
+                at(&entries[1], "2026-12-30", &own[1]["id"]),
+                "SLOT_NOT_IN_PLAN",
+            ),
+            (at(&entries[3], "2026-12-30", lunch), "UNPROCESSABLE"),
+            (at(&entries[0], "2026-12-29", lunch), "UNPROCESSABLE"),
+            (at(&entries[1], "2027-01-04", lunch), "UNPROCESSABLE"),
+            (at(&entries[1], "2026-12-27", lunch), "UNPROCESSABLE"),
+        ] {
+            let answer = copy(&app, &anna, to_group(json!([fine, bad]))).await;
+            assert_code(&answer, StatusCode::UNPROCESSABLE_ENTITY, code);
+        }
+        // A forgotten slotId is no „ohne Slot“.
+        let half = json!([{ "entryId": entries[0], "date": "2026-12-30" }]);
+        let (status, _) = copy(&app, &anna, to_group(half)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        for body in [
+            json!({ "target": { "groupId": bens_group } }),
+            json!({ "groupId": bens_group, "target": { "groupId": null } }),
+        ] {
+            let (status, _) = copy(&app, &anna, body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+        let group_week = format!("from=2026-12-01&to=2027-01-31&groupId={wg}");
+        let (_, nothing) = list(&app, &anna, &group_week).await;
+        assert_eq!(nothing["data"], json!([]));
+
+        let last_day = at(&entries[1], "2027-01-03", &Value::Null);
+        let (status, copied) = copy(&app, &anna, to_group(json!([fine, last_day]))).await;
+        assert_eq!(status, StatusCode::OK, "{copied}");
+        let evening = of_group[2]["id"].clone();
+        assert_eq!(
+            places(&copied),
+            [
+                (
+                    json!("e3"),
+                    json!("2026-12-29"),
+                    evening,
+                    json!(0),
+                    json!("dinner")
+                ),
+                (
+                    json!("e1"),
+                    json!("2026-12-30"),
+                    lunch.clone(),
+                    json!(0),
+                    json!("lunch")
+                ),
+                (
+                    json!("e2"),
+                    json!("2027-01-03"),
+                    Value::Null,
+                    json!(0),
+                    json!("dinner")
+                ),
+            ]
+        );
+
+        // Within one plan, too.
+        let body = json!({ "assignments": [at(&entries[0], "2026-12-28", &own[0]["id"])] });
+        let (status, copied) = copy(&app, &anna, body).await;
+        assert_eq!(status, StatusCode::OK, "{copied}");
+        assert_eq!(copied["data"][0]["text"], "e1");
+        assert_eq!(copied["data"][0]["slotId"], own[0]["id"]);
+        assert_eq!(copied["data"][1]["text"], "e2");
+        assert_eq!(copied["data"][1]["slotId"], own[2]["id"]);
     }
 }
 

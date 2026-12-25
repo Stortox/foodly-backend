@@ -49,6 +49,7 @@
 | `editorGroups`   | `GroupId[]`       | Groups whose current people can edit (Foodly-FE #598).                          |
 | `viewerGroups`   | `GroupId[]`       | Groups whose current people can view.                                           |
 | `myRole`         | `'owner' \| 'editor' \| 'viewer'` | The requesting user's effective role (highest over all access paths). |
+| `categoryShare`  | `'editor' \| 'viewer' \| null` | Highest role shared categories pass on for the recipe, to anyone (Foodly-FE #870). |
 | `name`           | `string`          | Recipe title. May contain `{tagId}` tokens for inline tag rendering.            |
 | `tags`           | `TagId[]`         | Array of tag IDs (= tag names).                                                 |
 | `source`         | `string \| null`  | URL or freetext source attribution.                                             |
@@ -249,13 +250,18 @@ needs to render — the `hash` for the serve URL and the display `name` — and 
 | Field        | Type                   | Notes                                        |
 |--------------|------------------------|----------------------------------------------|
 | `id`         | `UserCategoryId` (int) | Server-assigned.                             |
-| `user`       | `UserId`               | Owner (each user has their own categories).  |
+| `user`       | `UserId`               | Owner.                                       |
 | `name`       | `string`               | Display name (e.g. "Favoriten").             |
-| `recipes`    | `RecipeId[]`           | Ordered list of recipe IDs in this category. |
-| `order`      | `int \| null`          | Sort position among the user's categories.   |
+| `recipes`    | `RecipeId[]`           | Ordered list of the recipe IDs the user sees in this category. |
+| `order`      | `int \| null`          | Sort position among the requesting user's categories. |
 | `color`      | `string`               | Primary color (hex, e.g. `"#e11d48"`).       |
 | `colorLight` | `string \| null`       | Optional light-mode override color.          |
 | `colorDark`  | `string \| null`       | Optional dark-mode override color.           |
+| `myRole`     | `'owner' \| 'editor' \| 'viewer'` | The requesting user's role (Foodly-FE #871, like the fields below). |
+| `shared`     | `bool`                 | Shared with at least one person or group.    |
+| `myRecipes`  | `RecipeId[]`           | Of `recipes`, those the user added.          |
+| `privateRecipes` | `RecipeId[]`       | Of `recipes`, those the owner cannot pass on. Empty for everyone else. |
+| `hasPublicLink` | `bool`              | The category has an active public link (Foodly-FE #872). |
 
 > New accounts start with one ordinary category `Favoriten` (`order` 0, `#e11d48`, empty); see `POST /auth/register`.
 
@@ -285,15 +291,16 @@ members can read a group; only the owner can modify or delete it.
 
 ### MealPlanEntry
 
-A planned recipe or free text for one calendar day and meal (Foodly-FE #658).
+A planned recipe or free text for one calendar day and slot (Foodly-FE #658, #841).
 
 | Field       | Type                                     | Notes                                                        |
 |-------------|------------------------------------------|--------------------------------------------------------------|
 | `id`        | `int`                                    | Server-assigned.                                             |
 | `groupId`   | `GroupId \| null`                        | `null` = personal plan of the user.                           |
 | `date`      | `string` (`YYYY-MM-DD`)                  | Local calendar day, no time zone.                            |
-| `meal`      | `"breakfast" \| "lunch" \| "dinner"`      |                                                              |
-| `position`  | `int`                                    | Order within plan, day and meal; ties by `id`.               |
+| `slotId`    | `MealSlotId \| null`                     | A slot of the same plan; `null` = none („Überlegung“).       |
+| `meal`      | `"breakfast" \| "lunch" \| "dinner"`      | Always set, for apps from before the slots.                  |
+| `position`  | `int`                                    | Order within plan, day and slot; ties by `id`.               |
 | `servings`  | `number \| null`                         | Recipe entries only; two decimals like `sizeNumber`.          |
 | `text`      | `string \| null`                         | Free-text entries only, 1–120 characters.                     |
 | `createdBy` | `UserId \| null`                         | `null` after the author was deleted.                          |
@@ -302,6 +309,24 @@ A planned recipe or free text for one calendar day and meal (Foodly-FE #658).
 Constraints: exactly one plan (user or group) and exactly one of recipe and text. Personal plans are read and written
 by their user, group plans by every person of the group. Recipes may only be planned where they are visible: to the
 user, or to every current person of the group. The entry goes with its group, its recipe and (personal) its user.
+
+### MealSlot
+
+A row of the days of one plan (Foodly-FE #841). Every plan has 1 to 12.
+
+| Field             | Type               | Notes                                                              |
+|-------------------|--------------------|--------------------------------------------------------------------|
+| `id`              | `int`              | Server-assigned.                                                   |
+| `groupId`         | `GroupId \| null`  | `null` = personal plan of the user.                                |
+| `name`            | `string`           | Trimmed, 1–30 characters, unique per plan without regard to case.  |
+| `icon`            | `string`           | Icon reference as in tags (`lucide:…`, `tabler:…`, `fluent:…`).         |
+| `color`           | `string`           | `#rrggbb`.                                                         |
+| `position`        | `int`              | Order within the plan.                                             |
+| `time`            | `string \| null`   | `HH:MM`, local.                                                    |
+| `defaultServings` | `number \| null`   | Two decimals like `sizeNumber`.                                    |
+| `entryCount`      | `int`              | All entries in it, past ones too.                                  |
+
+The three standard slots are marked internally (`standard_meal`), so a request with `meal` finds them after a rename.
 
 ---
 
@@ -336,7 +361,8 @@ Permissions as in the planner: personal lists for their user, group lists for ev
 
 ### PublicLink
 
-A public read-only link to a recipe (Foodly-FE #515). Belongs to the recipe, not to its creator.
+A public read-only link to a recipe (Foodly-FE #515) or a category (#872). Belongs to the recipe or category, not to its
+creator.
 
 | Field       | Type             | Description                                                        |
 |-------------|------------------|--------------------------------------------------------------------|
@@ -346,11 +372,12 @@ A public read-only link to a recipe (Foodly-FE #515). Belongs to the recipe, not
 | `createdBy` | `UserId \| null` | Who created it; `null` once that account no longer exists.         |
 | `expiresAt` | `string \| null` | RFC 3339; `null` = never expires.                                  |
 
-Stored in `recipe_public_links` with `revoked_at`; only active links (not revoked, not expired) are returned.
+Stored in `recipe_public_links` and `category_public_links` with `revoked_at`; only active links (not revoked, not expired) are returned.
 
 ### Invite
 
-An invite link to a recipe (Foodly-FE #868): accepting it gives `role`. Belongs to the recipe, not to its creator.
+An invite link to a recipe (Foodly-FE #868) or a category (#872): accepting it gives `role`. Belongs to the recipe or
+category, not to its creator.
 
 | Field       | Type                   | Description                                                        |
 |-------------|------------------------|--------------------------------------------------------------------|
@@ -367,18 +394,18 @@ Stored in `share_invites` (with `revoked_at`) and `share_invite_uses`; only acti
 
 ### InvitePreview (Response-only)
 
-What `GET /public/invites/:token` returns: `kind` (`"recipe"`), `title`, `image` (`ImageRef | null`), `recipeCount`
-(`null` for a recipe), `role`, `inviter: { displayName }`, `expiresAt`.
+What `GET /public/invites/:token` returns: `kind` (`"recipe"` or `"category"`), `title`, `image` (`ImageRef | null`,
+`null` for a category), `recipeCount` (`null` for a recipe), `role`, `inviter: { displayName }`, `expiresAt`.
 
 ### AcceptedInvite (Response-only)
 
-What `POST /invites/:token/accept` returns: `kind`, `id` (of the recipe), `role` (effective role afterwards), `changed`.
+What `POST /invites/:token/accept` returns: `kind`, `id` (of the recipe or category), `role` (effective role afterwards), `changed`.
 
 ### RecipeSyncState (Response-only)
 
 One entry of `GET /recipes/sync-state` (Foodly-FE #624): `{ id, syncVersion, myRole, myAccessSince }` for every
 recipe the user can read. A cached recipe is stale when any of the three differs; `myRole`/`myAccessSince` are per
-user and can change without a new `syncVersion` (group membership).
+user and can change without a new `syncVersion` (group membership, shared categories).
 
 ### PublicRecipe (Response-only)
 
@@ -387,8 +414,14 @@ What `GET /public/recipes/:token` returns: the recipe content (`name`, `tags`, `
 `author: { displayName }`. Each `ingredient` in `sections` is `{ id, name, plural, weightPlural }`, the last two as in the
 catalog's `Ingredient` (`null` when it has none). No recipe id, no user ids, no shares, ratings, comments or personal notes.
 
-`POST /recipes/from-public-link` (`{ recipeToken }`) saves exactly this content as a `Recipe` of the caller. The copy keeps
+`POST /recipes/from-public-link` (`{ recipeToken }` or `{ categoryToken, recipeId }`) saves exactly this content as a `Recipe` of the caller. The copy keeps
 no reference to the original.
+
+### PublicCategory (Response-only)
+
+What `GET /public/categories/:token` returns (Foodly-FE #872): `name`, `color`, `colorLight`, `colorDark`,
+`owner: { displayName }` and `recipes`, each `{ id, name, tags, time, workMinutes, overallMinutes, mainImage }` with the
+fields of `Recipe`. Nobody the category is shared with, no user ids.
 
 ## Permissions Matrix
 
@@ -407,8 +440,8 @@ no reference to the original.
 | Delete any comment     | ✅     | ❌      | ❌      | ❌     |
 | Delete own comment     | ✅     | ✅      | ✅      | ❌     |
 
-The columns are the user's **effective** role (`myRole`): the highest over ownership, `editors`/`viewers` and the
-groups the recipe is shared with. All access checks, lists and searches use one source for it, the database view
+The columns are the user's **effective** role (`myRole`): the highest over ownership, `editors`/`viewers`, the
+groups the recipe is shared with and shared categories (at most the role of the person who added the recipe there). All access checks, lists and searches use one source for it, the database view
 `recipe_access`.
 
 `editors` and `viewers` exclude each other: putting a user into one list removes them from the other. A user who

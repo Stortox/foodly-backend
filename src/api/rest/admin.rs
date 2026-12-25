@@ -19,6 +19,7 @@ use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use serde::{Deserialize, Serialize};
 
 use crate::api::rest::auth::revoke_all_sessions;
+use crate::api::rest::category_sharing;
 use crate::api::rest::groups::{
     MAX_GROUP_MEMBERS, members_of, normalize_name, normalize_user_ids, replace_members,
 };
@@ -457,8 +458,13 @@ async fn delete_group(
     Path(g_id): Path<i64>,
 ) -> Result<StatusCode, AppError> {
     let mut conn = state.pool.get().await?;
-    let deleted = diesel::delete(groups::table.filter(groups::id.eq(g_id)))
-        .execute(&mut conn)
+    let deleted = conn
+        .transaction::<_, AppError, _>(async move |conn| {
+            category_sharing::lock_categories_with_group(conn, g_id).await?;
+            Ok(diesel::delete(groups::table.filter(groups::id.eq(g_id)))
+                .execute(conn)
+                .await?)
+        })
         .await?;
     if deleted == 0 {
         return Err(AppError::NotFound("Group not found".into()));
@@ -529,12 +535,15 @@ async fn set_group_owner(
                 .set(groups::owner_id.eq(target))
                 .execute(conn)
                 .await?;
-            // The old owner's access through the group's recipe shares
-            // counted from each share (`recipe_access`); as a member it counts
+            // The old owner's access through the group's recipe and category
+            // shares counted from each share (`recipe_access`); as a member it counts
             // from the later of share and joining. Joining no later than the
             // earliest share keeps their `myAccessSince` as it was.
             diesel::sql_query(
-                "INSERT INTO group_members (group_id, user_id, added_at)                  SELECT $1, $2, LEAST($3, (SELECT min(added_at) FROM recipe_groups                                            WHERE group_id = $1))",
+                "INSERT INTO group_members (group_id, user_id, added_at) \
+                 SELECT $1, $2, LEAST($3, \
+                     (SELECT min(added_at) FROM recipe_groups WHERE group_id = $1), \
+                     (SELECT min(added_at) FROM user_category_groups WHERE group_id = $1))",
             )
             .bind::<BigInt, _>(g_id)
             .bind::<BigInt, _>(owner)

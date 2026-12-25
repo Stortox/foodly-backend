@@ -318,10 +318,14 @@ CREATE INDEX idx_recipes_main_image ON recipes(main_image_id);  -- 017, orphan c
 > - `ingredients_bump_sync_version` / `images_bump_sync_version` (AFTER UPDATE, row): a real change of an
 >   ingredient's `name` or an image's `name`/`hash` bumps the recipes that show it; the catalog upserts re-running
 >   at every start change nothing.
+> - For `categoryShare` (036): the same kind of statement triggers on `user_category_members`, `user_category_groups`,
+>   `user_category_recipes` (only in shared categories, not for a changed `position`) and `group_members` (only the
+>   recipes the person added to shared categories), plus BEFORE DELETE triggers on `user_categories` and `users`,
+>   because a cascade is over before statement triggers fire.
 >
 > Not wired up on purpose: per-user tables outside the detail (`recipe_notes`, `recipe_comments`,
-> `user_category_recipes`, `recipe_public_links`, `share_invites`) and `group_members` (it changes `myRole`/`myAccessSince` only,
-> which `GET /recipes/sync-state` reports per user). A table that later becomes part of the detail needs triggers too.
+> `recipe_public_links`, `share_invites`). Joining a group otherwise changes `myRole`/`myAccessSince` only,
+> which `GET /recipes/sync-state` reports per user. A table that later becomes part of the detail needs triggers too.
 
 ---
 
@@ -538,9 +542,59 @@ CREATE TABLE user_category_recipes (
     category_id BIGINT NOT NULL REFERENCES user_categories(id) ON DELETE CASCADE,
     recipe_id   BIGINT NOT NULL REFERENCES recipes(id)         ON DELETE CASCADE,
     position    INT    NOT NULL DEFAULT 0,
+    added_by    BIGINT NOT NULL REFERENCES users(id)           ON DELETE CASCADE,  -- 036
+    added_at    TIMESTAMPTZ NOT NULL DEFAULT now(),                                -- 036
 
     PRIMARY KEY (category_id, recipe_id)
 );
+
+CREATE INDEX idx_user_category_recipes_recipe   ON user_category_recipes(recipe_id);
+CREATE INDEX idx_user_category_recipes_added_by ON user_category_recipes(added_by);
+```
+
+> `added_by` caps what a shared category passes on (view `category_active_recipes`). Rows from before 036 belong to the
+> category's owner, as does a row written without it (trigger `user_category_recipes_default_added_by`, for a backend
+> rolled back to before 036).
+
+---
+
+### `user_category_members`, `user_category_groups`
+
+Categories shared with people and with groups (Foodly-FE #870, migration 036): one role each.
+
+```sql
+CREATE TABLE user_category_members (
+    category_id BIGINT      NOT NULL REFERENCES user_categories(id) ON DELETE CASCADE,
+    user_id     BIGINT      NOT NULL REFERENCES users(id)           ON DELETE CASCADE,
+    role        TEXT        NOT NULL CHECK (role IN ('editor', 'viewer')),
+    added_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+    PRIMARY KEY (category_id, user_id)
+);
+
+CREATE INDEX idx_user_category_members_user ON user_category_members(user_id);
+
+-- user_category_groups: the same with `group_id` instead of `user_id`
+CREATE INDEX idx_user_category_groups_group ON user_category_groups(group_id);
+```
+
+---
+
+### `user_category_positions`
+
+Where a person sorted a category that is shared with them (Foodly-FE #871). Without a row it comes last. The owner's
+position is `user_categories.sort_order`; a transfer swaps the two. The row stays when the person leaves the category.
+
+```sql
+CREATE TABLE user_category_positions (
+    user_id     BIGINT NOT NULL REFERENCES users(id)           ON DELETE CASCADE,
+    category_id BIGINT NOT NULL REFERENCES user_categories(id) ON DELETE CASCADE,
+    sort_order  INT    NOT NULL,
+
+    PRIMARY KEY (user_id, category_id)
+);
+
+CREATE INDEX idx_user_category_positions_category ON user_category_positions(category_id);
 ```
 
 ---
@@ -620,10 +674,17 @@ CREATE INDEX idx_recipe_public_links_recipe ON recipe_public_links(recipe_id);
 
 ---
 
+### `category_public_links`
+
+Public read-only links to a category (Foodly-FE #872, migration 037): like `recipe_public_links`, with `category_id`
+(`REFERENCES user_categories(id) ON DELETE CASCADE`) instead of `recipe_id`.
+
+---
+
 ### `share_invites`
 
 Invite links (Foodly-FE #868, migration 033): accepting one gives `role`. Token, `created_by`, expiry and revocation as
-in `recipe_public_links`. Exactly one of `recipe_id` and `category_id` is set; categories follow with Foodly-FE #872.
+in `recipe_public_links`. Exactly one of `recipe_id` and `category_id` is set (categories: Foodly-FE #872).
 
 ```sql
 CREATE TABLE share_invites (
@@ -676,7 +737,8 @@ CREATE TABLE meal_plan_entries (
     user_id     BIGINT REFERENCES users(id) ON DELETE CASCADE,     -- personal plan
     group_id    BIGINT REFERENCES groups(id) ON DELETE CASCADE,    -- group plan
     date        DATE        NOT NULL,
-    meal        TEXT        NOT NULL,                              -- breakfast | lunch | dinner
+    slot_id     BIGINT REFERENCES meal_slots(id) ON DELETE SET NULL, -- 038; NULL = no slot
+    meal        TEXT        NOT NULL,                              -- breakfast | lunch | dinner, for old apps
     position    INT         NOT NULL,
     recipe_id   BIGINT REFERENCES recipes(id) ON DELETE CASCADE,
     text        TEXT,                                              -- free text, 1–120 characters
@@ -694,6 +756,40 @@ CREATE TABLE meal_plan_entries (
 CREATE INDEX idx_meal_plan_entries_user_date  ON meal_plan_entries(user_id, date)  WHERE user_id IS NOT NULL;
 CREATE INDEX idx_meal_plan_entries_group_date ON meal_plan_entries(group_id, date) WHERE group_id IS NOT NULL;
 CREATE INDEX idx_meal_plan_entries_recipe     ON meal_plan_entries(recipe_id);  -- cascade on recipe delete
+CREATE INDEX idx_meal_plan_entries_slot       ON meal_plan_entries(slot_id);
+```
+
+### `meal_slots`
+
+The slots of each plan (Foodly-FE #841, migration 038). The code checks that an entry's slot is one of its own plan and
+that a name is unique per plan without regard to case. The view `default_meal_slots` holds the three standard slots;
+registration and group creation copy it, and the migration does so for plans without any slot. A plan's last slot cannot
+be deleted, so those are the plans from before the slots, and a second start changes nothing.
+
+```sql
+CREATE TABLE meal_slots (
+    id               BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id          BIGINT REFERENCES users(id) ON DELETE CASCADE,     -- personal plan
+    group_id         BIGINT REFERENCES groups(id) ON DELETE CASCADE,    -- group plan
+    name             TEXT        NOT NULL,                              -- trimmed, 1–30 characters
+    icon             TEXT        NOT NULL,
+    color            TEXT        NOT NULL,                              -- #rrggbb
+    position         INT         NOT NULL,
+    time             TEXT,                                              -- HH:MM
+    default_servings NUMERIC(6,2),
+    standard_meal    TEXT,                                              -- breakfast | lunch | dinner, for old apps
+    CHECK (num_nonnulls(user_id, group_id) = 1),
+    CHECK (char_length(name) BETWEEN 1 AND 30),
+    CHECK (color ~ '^#[0-9a-f]{6}$'),
+    CHECK (time ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'),
+    CHECK (default_servings > 0),
+    CHECK (standard_meal IN ('breakfast', 'lunch', 'dinner')),
+    UNIQUE (user_id, standard_meal),
+    UNIQUE (group_id, standard_meal)
+);
+
+CREATE INDEX idx_meal_slots_user  ON meal_slots(user_id)  WHERE user_id IS NOT NULL;
+CREATE INDEX idx_meal_slots_group ON meal_slots(group_id) WHERE group_id IS NOT NULL;
 ```
 
 ---
@@ -771,14 +867,32 @@ and `meal_plan_entry_id`.
 
 ---
 
-### View `recipe_access`
+### Views `recipe_base_access`, `recipe_access`
 
-The single source of a user's effective role on a recipe: one row per `(recipe_id, user_id)` with
-`role` (`owner` > `editor` > `viewer`, highest path wins) and `since` (earliest access over all paths). Paths are
-the owner (`recipes.created_at`), `recipe_editors`/`recipe_viewers` (`added_at`) and, for every `recipe_groups` row,
-the group owner (share `added_at`) and each member (later of share and membership `added_at`). Every access check,
-`GET /recipes`, `POST /recipes/search` (visibility, `accessRights`, `accessSince`) and the category
-assignment check read this view.
+`recipe_access` is the single source of a user's effective role on a recipe: one row per `(recipe_id, user_id)` with
+`role` (`owner` > `editor` > `viewer`, highest path wins) and `since` (earliest access over all paths). Every access
+check, `GET /recipes`, `POST /recipes/search` (visibility, `accessRights`, `accessSince`) and the category
+assignment check read this view. Only adding to someone else's category asks `recipe_base_access` instead (#884).
+
+- `recipe_base_access` (019) has the paths without categories: the owner (`recipes.created_at`),
+  `recipe_editors`/`recipe_viewers` (`added_at`) and, for every `recipe_groups` row, the group owner (share `added_at`)
+  and each member (later of share and membership `added_at`).
+- `recipe_access` (036) adds shared categories: every person in the category gets the weaker of their role there and the
+  **base** role of the person who added the recipe, since the latest of the share, joining the group and `added_at` of
+  the recipe. Only base roles count, so there are no chains and no circles.
+
+019 creates only `recipe_base_access`: if it re-created `recipe_access` on every start, access through categories would
+be missing until 036 has run.
+
+### Views on categories (036)
+
+- `category_active_recipes`: the rows of `user_category_recipes` that count, with `rank`, the role the category can pass
+  on. A row counts while `added_by` is the category's owner or takes part in it and has a base role. What the owner added
+  without a base role stays theirs, with `rank` `NULL`. The base role is looked up per row (`LATERAL` with
+  `OFFSET 0`), so one person or one recipe never evaluates the whole `recipe_base_access`.
+- `category_access`: a user's role on a category (`owner`, `editor`, `viewer`).
+- `recipe_category_shares`: every share of a recipe through a category, with the role it passes on (`categoryShare`,
+  filters `shareStates` and `group`).
 
 ---
 
@@ -929,6 +1043,9 @@ erDiagram
     users |o--o{ meal_plan_entries : "personal plan"
     groups |o--o{ meal_plan_entries : "group plan"
     recipes |o--o{ meal_plan_entries : "planned"
+    users |o--o{ meal_slots : "personal plan"
+    groups |o--o{ meal_slots : "group plan"
+    meal_slots |o--o{ meal_plan_entries : "stands in"
     users |o--o{ shopping_lists : "personal list"
     groups |o--o{ shopping_lists : "group list"
     shopping_lists ||--o{ shopping_list_items : "contains"
@@ -954,6 +1071,8 @@ erDiagram
     user_ratings }o--|| users : "by"
 
     user_categories }o--o{ recipes : "contains (user_category_recipes)"
+    user_categories }o--o{ users : "shared with (user_category_members)"
+    user_categories }o--o{ groups : "shared with (user_category_groups)"
 ```
 
 > Pure key-pair junctions (`recipe_tags`, `recipe_images`, `user_category_recipes`, `group_members`) are drawn as
@@ -1038,7 +1157,10 @@ src/db/migrations/
 ├── 032_tag_aliases.sql           -- tag_aliases; legacy tags to variants and token rewrite as a one-off in Rust (#764)
 ├── 033_share_invites.sql         -- share_invites, share_invite_uses (#868)
 ├── 034_shopping_list_categories.sql -- shopping_lists.category_order, shopping_list_item_categories + trigger on ingredients.category (#856)
-└── 035_shopping_list_shares.sql  -- shopping_list_item_sources.amount/unit, shopping_list_items.manual filled once (#886)
+├── 035_shopping_list_shares.sql  -- shopping_list_item_sources.amount/unit, shopping_list_items.manual filled once (#886)
+├── 036_shared_categories.sql     -- user_category_members/_groups/_positions, user_category_recipes.added_by/added_at, recipe_access with categories (#870)
+├── 037_category_public_links.sql -- category_public_links (#872)
+└── 038_meal_slots.sql            -- meal_slots, default_meal_slots, meal_plan_entries.slot_id (#841)
 ```
 
 CHECK constraints that may change later (e.g. the ingredient category list in 014) are dropped and re-added on every

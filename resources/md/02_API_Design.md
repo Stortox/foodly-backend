@@ -5,7 +5,7 @@ a future phase for real-time live editing.
 
 All endpoints require a valid JWT in the `Authorization: Bearer <token>` header,
 except the public ones (`/health`, `/auth/register`, `/auth/login`, `/auth/refresh`,
-`GET /images/:hash`, `GET /public/recipes/:token` and `GET /public/invites/:token`). Responses use standard HTTP status codes and a consistent
+`GET /images/:hash` and everything under `/public/`). Responses use standard HTTP status codes and a consistent
 JSON error envelope.
 
 Every authenticated request also checks the account in the database: a token of a deleted account gets `401`,
@@ -519,7 +519,7 @@ Search and list recipes accessible to the authenticated user (owned + shared as 
   }
 }
 ```
-*(All fields are optional. Filters use strict AND logic where arrays are provided. The ID/string filter arrays (`categories`, `tags`, `ingredients`) accept at most **100** entries; the enum filter arrays (`accessRights`, `shareStates`) accept at most **10** entries (duplicates are deduped and there are only three variants each). `accessRights` matches the user's **effective role** (`myRole`): a direct viewer who is editor through a group counts as `editor` only. `shareStates` counts direct and group shares: `shared` = has viewers or viewer groups, `collaborative` = has editors or editor groups, `private` = own recipe with neither. Requests exceeding a cap are rejected with `422 Unprocessable` (`"categories accepts at most 100 entries"`, `"accessRights accepts at most 10 entries"`, etc.). `group` (a group id) keeps only recipes **shared with that group** (as editor or viewer group, see [`PUT /recipes/:id/groups`](#put-apiv1recipesidgroups)); recipes shared with every person of the group one by one do not count, and a group of just its owner does not list all of the owner's recipes. *(This replaces decision F1 a, "shared with every person of the group", Foodly-FE #598.)* It combines with all other filters and sorts, and `total` counts with it. A group the requesting user cannot see (neither owner nor member, or unknown) is rejected with `404 Not Found`. Sort fields are case-sensitive; the snake_case spellings `work_time`, `total_time`, `created_at` and `updated_at` are accepted as aliases of `workTime`, `totalTime`, `createdAt` and `updatedAt`. Every sort ends with `id ASC` as tie-breaker, so paging never repeats or skips a recipe. `rating` sorts by the average of all ratings (quarter steps count); recipes without a rating come last in **both** directions.)*
+*(All fields are optional. Filters use strict AND logic where arrays are provided. The ID/string filter arrays (`categories`, `tags`, `ingredients`) accept at most **100** entries; the enum filter arrays (`accessRights`, `shareStates`) accept at most **10** entries (duplicates are deduped and there are only three variants each). `accessRights` matches the user's **effective role** (`myRole`): a direct viewer who is editor through a group counts as `editor` only. `shareStates` counts direct, group and category shares, the latter with the role they pass on: `shared` = has viewers or viewer groups, `collaborative` = has editors or editor groups, `private` = own recipe with neither. `categories` takes the user's own categories and those shared with them; any other id matches nothing. Requests exceeding a cap are rejected with `422 Unprocessable` (`"categories accepts at most 100 entries"`, `"accessRights accepts at most 10 entries"`, etc.). `group` (a group id) keeps only recipes **shared with that group** (as editor or viewer group, see [`PUT /recipes/:id/groups`](#put-apiv1recipesidgroups), or through a category shared with it); recipes shared with every person of the group one by one do not count, and a group of just its owner does not list all of the owner's recipes. *(This replaces decision F1 a, "shared with every person of the group", Foodly-FE #598.)* It combines with all other filters and sorts, and `total` counts with it. A group the requesting user cannot see (neither owner nor member, or unknown) is rejected with `404 Not Found`. Sort fields are case-sensitive; the snake_case spellings `work_time`, `total_time`, `created_at` and `updated_at` are accepted as aliases of `workTime`, `totalTime`, `createdAt` and `updatedAt`. Every sort ends with `id ASC` as tie-breaker, so paging never repeats or skips a recipe. `rating` sorts by the average of all ratings (quarter steps count); recipes without a rating come last in **both** directions.)*
 
 **Response `200 OK`:**
 ```json
@@ -555,13 +555,15 @@ Search and list recipes accessible to the authenticated user (owned + shared as 
 }
 ```
 
-> **Scope:** The backend **only returns recipes where the user is `owner`, `editor`, or `viewer`**, directly or through a group the recipe is shared with. The frontend does not need to filter by access itself. The `cursor` in the response represents the next page number as a string, or `null` if there are no more pages. `total` is the number of matches across all pages with the same filters (independent of `page`/`limit`; `limit=1` is a cheap way to count). `GET /recipes` returns it too.
+> **Scope:** The backend **only returns recipes where the user is `owner`, `editor`, or `viewer`**, directly, through a group the recipe is shared with or through a [shared category](#shared-categories). The frontend does not need to filter by access itself. The `cursor` in the response represents the next page number as a string, or `null` if there are no more pages. `total` is the number of matches across all pages with the same filters (independent of `page`/`limit`; `limit=1` is a cheap way to count). `GET /recipes` returns it too.
 
-> **`myRole`:** the *requesting* user's effective role, `"owner"`, `"editor"` or `"viewer"`: the highest over ownership, the direct lists and every group the recipe is shared with that the user currently belongs to (as owner or member of the group). The frontend uses it instead of deriving the role itself.
+> **`myRole`:** the *requesting* user's effective role, `"owner"`, `"editor"` or `"viewer"`: the highest over ownership, the direct lists, every group the recipe is shared with that the user currently belongs to (as owner or member of the group), and every [shared category](#shared-categories). The frontend uses it instead of deriving the role itself.
 
-> **`myAccessSince`:** when the *requesting* user gained access to the recipe, the **earliest** over all their access paths: for the `owner` it equals `createdAt`; for a direct editor/viewer it is the share's `added_at`; through a group it is the later of the group share's `added_at` and the user joining the group (the group owner counts from the share). Use it for "recently shared with you" ordering; `sort.field = "accessSince"` orders by the same value.
+> **`myAccessSince`:** when the *requesting* user gained access to the recipe, the **earliest** over all their access paths: for the `owner` it equals `createdAt`; for a direct editor/viewer it is the share's `added_at`; through a group it is the later of the group share's `added_at` and the user joining the group (the group owner counts from the share); through a category it is the latest of the share, joining the group and the recipe being added. Use it for "recently shared with you" ordering; `sort.field = "accessSince"` orders by the same value.
 
-> **`syncVersion`** (preview and detail, Foodly-FE #624): a counter that grows with **every** change visible in `GET /recipes/:id` for any user: content (`PUT`, incl. tags, sections, ingredients, steps, nutrition, source, images and main image), ratings of any user (set and delete), editors and viewers (set, leave via `members/me`), group shares, ownership transfer, and the shared rows the detail shows by reference (catalog name of a linked ingredient, image name). It can grow by more than one per request; compare for equality only. It does **not** change for per-user data outside the detail (personal notes, comments, categories, public links) nor for `myRole`/`myAccessSince` (see `GET /recipes/sync-state`). `updatedAt` stays the content timestamp: ratings and shares do not move it, so the conflict check (`baseUpdatedAt`) is unaffected. Existing recipes start at 1.
+> **`categoryShare`** (preview and detail, Foodly-FE #870): the highest role, `"editor"` or `"viewer"`, that [shared categories](#shared-categories) pass on for this recipe, to anyone; `null` when none passes it on. The same for every user, and it never names the category.
+
+> **`syncVersion`** (preview and detail, Foodly-FE #624): a counter that grows with **every** change visible in `GET /recipes/:id` for any user: content (`PUT`, incl. tags, sections, ingredients, steps, nutrition, source, images and main image), ratings of any user (set and delete), editors and viewers (set, leave via `members/me`), group shares, everything that can change `categoryShare` (it may also grow when the value stays the same), ownership transfer, and the shared rows the detail shows by reference (catalog name of a linked ingredient, image name). It can grow by more than one per request; compare for equality only. It does **not** change for per-user data outside the detail (personal notes, comments, categories that are not shared, the order within a category, public links) nor for `myRole`/`myAccessSince` (see `GET /recipes/sync-state`). `updatedAt` stays the content timestamp: ratings and shares do not move it, so the conflict check (`baseUpdatedAt`) is unaffected. Existing recipes start at 1.
 
 **Errors:**
 - `400 Bad Request` — malformed query string (`page` / `limit` not integers), or a request body that is not valid JSON syntax. Both are rejected by the axum extractors before the handler runs.
@@ -662,7 +664,7 @@ Get a single recipe with **full data** including sections, ingredients, steps, n
 
 ### `GET /api/v1/recipes/sync-state`
 
-Compact state of **every** recipe the user can read (owner, direct share, group share; the same access rule as
+Compact state of **every** recipe the user can read (owner, direct, group or category share; the same access rule as
 everywhere else), ordered by `id`, **not paginated**. For the frontend's delta sync (Foodly-FE #624): it reloads
 `GET /recipes/:id` only for entries where any of the three values differs from its cache, and drops cached
 recipes that are missing here (deleted, or access revoked).
@@ -673,7 +675,7 @@ recipes that are missing here (deleted, or access revoked).
 ```
 
 > `myRole` and `myAccessSince` are per user and can change without a new `syncVersion`, e.g. when the user joins
-> or leaves a group the recipe is shared with. Same semantics as in the previews. No further fields.
+> or leaves a group the recipe is shared with, or a category is shared with them. Same semantics as in the previews. No further fields.
 
 **Errors:** `401 Unauthorized`.
 
@@ -895,7 +897,8 @@ Create a personal copy of a recipe. The authenticated user becomes the owner of 
 Saves a publicly shared recipe as the caller's own (Foodly-FE #869). The link stands in for read access: the caller gets
 the copy and no access to the original.
 
-**Request:** `{ "recipeToken": "q5Yv…" }`, the token of a [public link](#public-recipe-links).
+**Request:** `{ "recipeToken": "q5Yv…" }`, the token of a [public link](#public-recipe-links), or
+`{ "categoryToken": "q5Yv…", "recipeId": 12 }` for a recipe a [public link to a category](#public-category-links) shows.
 
 The copy has the content [`GET /public/recipes/:token`](#get-apiv1publicrecipestoken) shows, under exactly the same name
 (no ` (Copy)`): sections, ingredients with their catalog link and `displayName`, tags, nutrition, images, source, notes.
@@ -907,9 +910,10 @@ As with every save, `{…}` tag tokens in texts take the spelling of the stored 
 
 **Errors:**
 - `401 Unauthorized` — not signed in.
-- `404 Not Found` — unknown token (also after the recipe was deleted).
+- `404 Not Found` — unknown token (also after the recipe or category was deleted), or the category's link does not show
+  this recipe.
 - `410 Gone` — code `LINK_GONE`: the link was revoked or has expired.
-- `422 Unprocessable` — `recipeToken` missing or not a string.
+- `422 Unprocessable` — neither of the two forms, both at once, or a wrong type.
 
 ---
 
@@ -930,7 +934,8 @@ There is no "only I may share" switch, and the recipe has no extra `canManageSha
 | `PUT /recipes/:id/editors` | ✓ | ✓ | only unchanged | `403` |
 | `PUT /recipes/:id/viewers` | ✓ | ✓ | only adding (superset, no editor) | `403` |
 | `PUT /recipes/:id/groups` | ✓ | ✓ | only adding viewer groups (`viewers` superset, `editors` unchanged) | `403` |
-| `DELETE /recipes/:id/members/me` | `409` | ✓ direct; `409` if only through a group | ✓ direct; `409` if only through a group | `404` |
+| `DELETE /recipes/:id/members/me` | `409` | ✓ direct; `409` if only through a group or category | ✓ direct; `409` if only through a group or category | `404` |
+| `GET /recipes/:id/access` | ✓ | ✓ | `403` | `403` |
 | `PUT /recipes/:id/owner` | ✓ | `403` | `403` | `403` |
 | `DELETE /recipes/:id` | ✓ | `403` | `403` | `403` |
 
@@ -1024,13 +1029,31 @@ Replace the group shares of a recipe (Foodly-FE #598). Both lists are required; 
 
 ### `DELETE /api/v1/recipes/:id/members/me`
 
-A direct editor or viewer removes themselves from the recipe's share (they were not asked when it was shared). Access through a group is left by leaving the group ([`DELETE /groups/:id/members/me`](#delete-apiv1groupsidmembersme)); a user who still has access through a group after this call keeps it. Afterwards the recipe no longer shows up for them in `GET /recipes`, `POST /recipes/search` or `GET /recipes/:id` (`403`), exactly as if the owner had removed them. Their personal note, rating and comments on the recipe stay stored, as when the owner removes them: ratings and comments remain visible to the others, the note becomes visible to them again if the recipe is shared with them again. Does not change the recipe's `updatedAt`.
+A direct editor or viewer removes themselves from the recipe's share (they were not asked when it was shared). Access through a group is left by leaving the group ([`DELETE /groups/:id/members/me`](#delete-apiv1groupsidmembersme)); a user who still has access through a group after this call keeps it. The same goes for access through a [shared category](#shared-categories), left with [`DELETE /categories/:id/members/me`](#delete-apiv1categoriesidmembersme). Afterwards the recipe no longer shows up for them in `GET /recipes`, `POST /recipes/search` or `GET /recipes/:id` (`403`), exactly as if the owner had removed them. Their personal note, rating and comments on the recipe stay stored, as when the owner removes them: ratings and comments remain visible to the others, the note becomes visible to them again if the recipe is shared with them again. Does not change the recipe's `updatedAt`.
 
 **Response `204 No Content`**
 
 **Errors:**
 - `404 Not Found` — recipe does not exist, or the user has no access to it (also when calling it a second time). Unlike other recipe routes, a recipe that exists but is not shared with the user also answers `404`, not `403`.
-- `409 Conflict` — user is the owner (an owner can only delete the recipe), or the user is no direct editor/viewer and has access only through a group.
+- `409 Conflict` — user is the owner (an owner can only delete the recipe), or the user is no direct editor/viewer and has access only through a group. With code `ACCESS_VIA_CATEGORY` when it is only through a category.
+
+---
+
+### `GET /api/v1/recipes/:id/access`
+
+The shared categories that pass the recipe on, for its owner and editors (Foodly-FE #871). It names who is behind each one,
+not the category: access ends by taking the recipe from the person who added it.
+
+**Response `200 OK`:**
+```json
+{
+  "categories": [{ "ownerId": 3, "addedBy": 7, "role": "viewer", "personCount": 4 }]
+}
+```
+
+`role` is the highest role the category passes on, `personCount` everyone in it, its owner included, each person once.
+
+**Errors:** `403 Forbidden` for viewers and without access, `404 Not Found` for an unknown recipe.
 
 ---
 
@@ -1157,7 +1180,7 @@ Reachability: CORS allows `GET` from the configured `CORS_ALLOWED_ORIGINS` (the 
 
 Whoever accepts an invite link becomes a direct editor or viewer of the recipe. Owner and editors (effective role) manage
 the links; viewers get `403`. An invite belongs to the recipe, not to its creator. Not to be confused with the
-registration codes under `/admin/invites`. Invites to categories follow with Foodly-FE #872.
+registration codes under `/admin/invites`. For categories see [Invite links to categories](#invite-links-to-categories).
 
 Removing someone from the recipe does not revoke its invites: whoever knows an active link they never redeemed can still
 accept it. To keep a removed person out, revoke the active invites as well.
@@ -1225,19 +1248,22 @@ Revokes an invite; from then on it answers `410`. Whoever accepted it keeps thei
 }
 ```
 
-`image` is the recipe's main image or `null`. `recipeCount` is for categories, `null` for a recipe. `inviter` is the
-creator, or the recipe's owner once the creator's account no longer exists. No user ids, emails or recipe content.
+`image` is the recipe's main image or `null`. For a category `kind` is `"category"`, `title` its name, `image` `null` and
+`recipeCount` the number of recipes the invited person will see (`null` for a recipe). `inviter` is the
+creator, or the owner of the recipe or category once the creator's account no longer exists. No user ids, emails or recipe content.
 
 A used-up invite still answers `200`, because without authentication the server cannot tell whether a participant asks;
 accepting it reports `INVITE_USED_UP`.
 
-**Errors:** `404` (unknown token, also after the recipe was deleted), `410` (code `LINK_GONE`: revoked or expired), `429`.
+**Errors:** `404` (unknown token, also after the recipe or category was deleted), `410` (code `LINK_GONE`: revoked or
+expired), `429`.
 
 ### `POST /api/v1/invites/:token/accept`
 
-Makes the caller a direct editor or viewer. No request body.
+Makes the caller a direct editor or viewer of the recipe or category. No request body.
 
-**Response `200 OK`:** `{ "kind": "recipe", "id": 12, "role": "editor", "changed": true }`
+**Response `200 OK`:** `{ "kind": "recipe", "id": 12, "role": "editor", "changed": true }`, for a category with `kind`
+`"category"` and its id.
 
 `role` is the caller's effective role afterwards. `changed` is `false` when they already had the same or a higher
 effective role (also as owner or through a group): nothing changes and nothing is counted. A viewer becomes an editor
@@ -1249,7 +1275,7 @@ through an editor invite and keeps their `added_at` (`myAccessSince`).
 - `409 Conflict` — code `INVITE_ALREADY_USED`: the caller redeemed this invite before and no longer has its role (left,
   removed or given a lower one). They need a new invite.
 - `410 Gone` — code `INVITE_USED_UP`: `maxUses` people have accepted it.
-- `409 Conflict` — code `CONFLICT`: the recipe already has 100 editors or viewers; not counted.
+- `409 Conflict` — code `CONFLICT`: the recipe already has 100 editors or viewers, the category 100 people; not counted.
 
 ---
 
@@ -1366,11 +1392,27 @@ not belong to this recipe.
 
 ## User Categories
 
-Categories are **per-user** — each user has their own set. The authenticated user can only access their own categories.
+A category belongs to one user, its owner, who can share it with people and groups (Foodly-FE #871). Everyone else gets
+`404` for it, participants get `403` for what only the owner may do: name, colors, setting the whole recipe list, shares, transfer,
+delete.
+
+### Shared categories
+
+A category is shared with people and groups, as `editor` or `viewer`, at most 100 of each. For the recipes in it
+(Foodly-FE #870):
+
+- Everyone in the category (its owner, the people, everyone in the groups) sees the recipe in the **weaker** of two
+  roles: their own role in the category, and the role the person who **added** the recipe has on it as owner, through a
+  direct or a group share. Owners count as editors, so nobody becomes the owner of a recipe through a category.
+- Access through a category is not passed on through another one.
+- A recipe stops counting when the person who added it leaves the category, is removed or loses their access to the
+  recipe. When they become a viewer of the category, it stays.
+- Roles over all paths combine as everywhere: the highest wins (`myRole`), the earliest access counts (`myAccessSince`).
 
 ### `GET /api/v1/categories`
 
-List all categories of the authenticated user, ordered by `order`.
+List the categories of the authenticated user, ordered by `order`: only their own, or with `include=shared` also those
+shared with them. A shared one they have not sorted yet comes last.
 
 **Query parameters:**
 
@@ -1378,6 +1420,7 @@ List all categories of the authenticated user, ordered by `order`.
 |-----------|----------|----------|--------------------------------------------------------------------|
 | `page`    | `int`    | no       | 1-based page number (default: `1`).                                |
 | `limit`   | `int`    | no       | Page size (default: `20`, max: `100`).                             |
+| `include` | `string` | no       | `shared` adds the categories shared with the user, others are `422`. |
 
 **Response `200 OK`:**
 ```json
@@ -1391,12 +1434,28 @@ List all categories of the authenticated user, ordered by `order`.
       "order": 0,
       "color": "#e11d48",
       "colorLight": null,
-      "colorDark": null
+      "colorDark": null,
+      "myRole": "owner",
+      "shared": true,
+      "myRecipes": [1, 6, 8, 13],
+      "privateRecipes": [6],
+      "hasPublicLink": true
     }
   ],
   "cursor": "2"
 }
 ```
+
+- `recipes`: the user's recipes in the category. Rows that stopped counting (see above) are missing for everyone. The
+  owner's list keeps what they added themselves, also when they can no longer read it.
+- `myRole`: `owner`, `editor` or `viewer`, the highest over a direct share and groups.
+- `shared`: shared with at least one person or group.
+- `myRecipes`: of `recipes`, those the user added.
+- `privateRecipes`: of `recipes`, those the owner added but cannot pass on, because they see them only through another
+  category or not at all any more. Only the owner gets them, for others they are missing in `recipes` and this list is
+  empty.
+- `hasPublicLink`: the category has an active [public link](#public-category-links). Everyone in it learns that, for
+  instance before adding a recipe; the link itself only the owner sees.
 
 > `cursor` is the next `page` number when more data is available, otherwise `null`. Pass it back as `page` to fetch the next page.
 
@@ -1440,13 +1499,15 @@ Update a category's metadata (name, colors). Does **not** change the recipe list
 **Response `200 OK`:** *(full category object)*
 
 **Errors:**
-- `404 Not Found` — category does not exist or belongs to another user.
+- `403 Forbidden` — the category is only shared with the user.
+- `404 Not Found` — category does not exist or the user has no access to it.
 
 ---
 
 ### `DELETE /api/v1/categories/:id`
 
-Delete a category. Recipes in it are **not** deleted; they become uncategorized.
+Delete a category. Recipes in it are **not** deleted; they become uncategorized. Everyone it was shared with loses it, and
+the access to recipes they had only through it. Only the owner (`403` for participants).
 
 **Response `204 No Content`**
 
@@ -1454,9 +1515,19 @@ Delete a category. Recipes in it are **not** deleted; they become uncategorized.
 
 ### `PUT /api/v1/categories/:id/recipes`
 
-Set the ordered list of recipe IDs in this category (replaces the current list).
+Set order and content of the owner's category as a whole: for sorting, and for older apps. New apps add and remove single
+recipes with the endpoints below.
 
-**Bound:** at most **500** recipe IDs per request (`422 Unprocessable` beyond that).
+- Recipes the owner added and that are missing in the list are removed.
+- Recipes **others** added are never removed: the list may come from an app that does not know them yet. Missing ones go to
+  the end.
+- Recipes already in the category may be in the list even if the owner has no access to them any more. They keep who added
+  them and when.
+- If the row of a recipe in the list stopped counting (see [Shared categories](#shared-categories)), it becomes the
+  owner's if they can read the recipe, and stays as it is otherwise.
+
+**Bound:** at most **500** recipe IDs per request and 500 recipes in the category (`422 Unprocessable` beyond that). Rows
+that do not count at the moment are not part of the 500, so when someone comes back it can be more.
 
 **Request:**
 ```json
@@ -1473,13 +1544,49 @@ Set the ordered list of recipe IDs in this category (replaces the current list).
 ```
 
 **Errors:**
-- `422 Unprocessable` — recipe IDs that the user doesn't have access to, or more than 500 recipe IDs in the request.
+- `403 Forbidden` — the category is only shared with the user.
+- `404 Not Found` — category does not exist or the user has no access to it.
+- `422 Unprocessable` — new recipe IDs that the user doesn't have access to, an ID twice, more than 500 recipe IDs in the
+  request, or new ones that would make more than 500 recipes in the category.
+
+---
+
+### `PUT /api/v1/categories/:id/recipes/:recipeId`
+
+Add one recipe at the end, for the owner and editors of the category (Foodly-FE #884). No request body.
+
+- Already in the category: nothing changes, not even who added it.
+- Its row stopped counting: it becomes the caller's, at the end and with the current time.
+- Only the owner sees it there (`privateRecipes`) and an editor adds it: it becomes the editor's too, so everyone sees it,
+  but keeps its place. From then on it leaves the category like every recipe of the editor.
+
+**Response `200 OK`:** *(full category object)*
+
+**Errors:**
+- `403 Forbidden` for viewers, `404 Not Found` without access to the category.
+- `422 Unprocessable` with code `RECIPE_NOT_SHAREABLE` — an editor has no access to the recipe as its owner, directly or
+  through a group. What they see only through a category cannot be passed on.
+- `422 Unprocessable` — the owner cannot read the recipe, or the category already has 500 recipes. In their own category
+  owners may add every recipe they can read.
+
+---
+
+### `DELETE /api/v1/categories/:id/recipes/:recipeId`
+
+Remove one recipe. The owner removes any, an editor only those they added.
+
+**Response `204 No Content`**, also when the recipe is not in the category.
+
+**Errors:** `403 Forbidden` for viewers and for editors on a recipe someone else added, `404 Not Found` without access to
+the category.
 
 ---
 
 ### `PUT /api/v1/categories/order`
 
-Reorder all categories at once. Expects the full list of category IDs in the desired order.
+Reorder all categories at once. Expects the full list of category IDs in the desired order, the user's own and those
+shared with them. It changes only the order of the user, nobody else's. IDs of other categories are ignored, and a list
+with only the user's own categories (older apps) leaves the position of the shared ones as it is.
 
 **Bound:** at most **100** category IDs per request (`422 Unprocessable` beyond that).
 
@@ -1501,6 +1608,137 @@ Reorder all categories at once. Expects the full list of category IDs in the des
   ]
 }
 ```
+
+---
+
+### `GET /api/v1/categories/:id/members`
+
+Who the category is shared with, for everyone in it.
+
+**Response `200 OK`:**
+```json
+{
+  "owner": 1,
+  "members": [{ "userId": 2, "role": "editor", "addedAt": "2026-12-24T18:00:00+00:00" }],
+  "groups": [{ "groupId": 5, "name": "WG", "role": "viewer", "addedAt": "2026-12-24T18:00:00+00:00" }]
+}
+```
+
+---
+
+### `PUT /api/v1/categories/:id/members/:userId`, `PUT /api/v1/categories/:id/groups/:groupId`
+
+Share with a person or a group, or change their role, which keeps `addedAt`. Only the owner. Each is set on its own, not as
+a list: a list would throw out whoever joined while the dialog was open.
+
+**Request:** `{ "role": "editor" }` or `{ "role": "viewer" }`
+
+**Response `200 OK`:** as `GET /categories/:id/members`.
+
+**Errors:**
+- `403 Forbidden` for participants, `404 Not Found` without access.
+- `422 Unprocessable` — unknown user, the owner themselves, a group the owner does not see (not owner or member of it),
+  or already 100 people or 100 groups. A group already in the category stays when the owner leaves it, but its role can
+  no longer be changed.
+
+---
+
+### `DELETE /api/v1/categories/:id/members/:userId`, `DELETE /api/v1/categories/:id/groups/:groupId`
+
+End a share. Only the owner. What the person added stops counting (see [Shared categories](#shared-categories)).
+
+**Response `204 No Content`**, also when the category was not shared with them.
+
+---
+
+### `DELETE /api/v1/categories/:id/members/me`
+
+Leave the category. Someone who is also in it through a group keeps that access.
+
+**Response `204 No Content`**
+
+**Errors:**
+- `404 Not Found` — category does not exist or the user has no access to it.
+- `409 Conflict` — with code `ACCESS_VIA_GROUP` when the user is in it only through a group: they leave the group
+  instead. Without it for the owner, who can only transfer or delete the category.
+
+---
+
+### `PUT /api/v1/categories/:id/owner`
+
+The owner hands the category to one of its **direct editors** (not one through a group) and becomes an editor. All
+recipes, who added them and everyone's access stay, also to recipes the new owner sees only through the category. Both keep
+the category's position in their list. For the new owner `myAccessSince` can move back to when a recipe was added, as for
+every owner. Exception: the previous owner's `privateRecipes` are only visible to an owner who
+added them, so they no longer count.
+
+**Request:** `{ "userId": 7 }`
+
+**Response `200 OK`:** the category as the previous owner now sees it.
+
+**Errors:**
+- `403 Forbidden` for participants, `404 Not Found` without access.
+- `422 Unprocessable` — the target is no direct editor of the category.
+
+---
+
+### Invite links to categories
+
+`GET /api/v1/categories/:id/invites`, `POST /api/v1/categories/:id/invites`,
+`DELETE /api/v1/categories/:id/invites/:inviteId` (Foodly-FE #872)
+
+Whoever accepts one becomes a direct editor or viewer of the category. Requests, responses, errors and limits are those of
+the [invite links to recipes](#invite-links-foodly-fe-868), preview and accept use the same endpoints. Different is who
+manages them: only the category's **owner** (`403` for participants, `404` without access). After a transfer that is the
+new owner, and the links stay valid.
+
+---
+
+### Public category links
+
+`GET /api/v1/categories/:id/public-links`, `POST /api/v1/categories/:id/public-links`,
+`DELETE /api/v1/categories/:id/public-links/:linkId` (Foodly-FE #872)
+
+Read-only links to a category for people without an account. Like the [public recipe links](#public-recipe-links), but
+managed only by the category's **owner** (`403` for participants, `404` without access).
+
+### `GET /api/v1/public/categories/:token`
+
+**No authentication.** Same headers and rate limit as [`GET /public/recipes/:token`](#get-apiv1publicrecipestoken).
+
+```json
+{
+  "name": "Backen",
+  "color": "#0ea5e9",
+  "colorLight": null,
+  "colorDark": null,
+  "owner": { "displayName": "Anna" },
+  "recipes": [
+    {
+      "id": 12,
+      "name": "Apfelkuchen",
+      "tags": ["vegan"],
+      "time": null,
+      "workMinutes": 20,
+      "overallMinutes": 60,
+      "mainImage": { "id": 3, "hash": "ab12…", "name": null }
+    }
+  ]
+}
+```
+
+`recipes` are in the order of the category, all at once. Only those are in it whose person who **added** them is owner or
+editor of the recipe, directly or through a group: nobody publishes what was only shown to them. When they lose that role
+or leave the category, the recipe is gone with the next request. **Not included:** who takes part, user ids, emails.
+
+**Errors:** `404` (unknown token, also after the category was deleted), `410` (code `LINK_GONE`), `429`.
+
+### `GET /api/v1/public/categories/:token/recipes/:recipeId`
+
+**No authentication.** One of the recipes above, as `PublicRecipe` like
+[`GET /public/recipes/:token`](#get-apiv1publicrecipestoken).
+
+**Errors:** as above; `404` also for a recipe the list does not show, whether it exists or not.
 
 ---
 
@@ -1612,8 +1850,7 @@ A member leaves the group (they were not asked when added). Afterwards the group
 ## Meal Plan
 
 The planner (Foodly-FE #658): entries per **local calendar day** (`date` as `YYYY-MM-DD`, no time zone, years 1–9999,
-otherwise `422`) and meal
-(`breakfast`, `lunch`, `dinner`). Each entry is a recipe or a free text. Every user has a personal plan, every group
+otherwise `422`) and slot. Each entry is a recipe or a free text. Every user has a personal plan, every group
 has one plan.
 
 | Plan     | Who reads and writes it                  | Recipes that may be planned                                    |
@@ -1625,12 +1862,22 @@ Anyone else gets `404` for the plan's entries and group id. Planning never share
 planned recipe later keeps the entry, but reads it as `recipe: { id, name: null, mainImage: null }` („Kein Zugriff“).
 Entries of a group go with the group, entries of a recipe go with the recipe, personal entries go with their user.
 
+**Slots** (Foodly-FE #841) are the rows of a day. Each plan has its own, 1 to 12; new users and groups start with
+Frühstück, Mittag and Abend. An entry stands in one slot of its plan or in none (`slotId: null`, „Überlegung“).
+
+**`meal`** (`breakfast`, `lunch`, `dinner`) is there for apps from before the slots. Every entry has one, set when it
+is put into its slot: that of its slot if it is one of the three standard slots (also after a rename), else that of the
+nearest standard slot before it, else `breakfast`; `dinner` in a plan without standard slots. An entry without a slot
+keeps the `meal` it had, a new one gets `dinner`. A request with `meal` means the matching standard slot; if that one
+is deleted, the entry has no slot and keeps the `meal`.
+
 **Entry** (`MealPlanEntry`):
 ```json
 {
   "id": 12,
   "groupId": 4,
   "date": "2026-12-21",
+  "slotId": 9,
   "meal": "dinner",
   "position": 0,
   "servings": 2.5,
@@ -1642,14 +1889,14 @@ Entries of a group go with the group, entries of a recipe go with the recipe, pe
 `groupId: null` = personal plan. A free-text entry has `text` and `recipe: null`; a recipe entry `recipe` and
 `text: null`. `servings` (recipe entries only, optional) follows the rules of `sizeNumber`: up to two decimals,
 rounded half away from zero, between 0.01 and 9999.99, whole values as JSON integers. `position` orders the entries
-of one plan, day and meal; new and moved entries go to the end, ties (two people adding at the same moment) fall back
+of one plan, day and slot; new and moved entries go to the end, ties (two people adding at the same moment) fall back
 to the id. `createdBy` becomes `null` when that user is deleted.
 
 ### `GET /api/v1/meal-plan?from=2026-12-21&to=2026-12-27[&groupId=4 | &personal=true]`
 
 All entries from `from` to `to` (both included) of the personal plan and the plans of all the caller's groups,
-or only one group's plan (`groupId`) or only the personal plan (`personal=true`). Sorted by `date`, `meal` (breakfast,
-lunch, dinner), `position`. Not paginated.
+or only one group's plan (`groupId`) or only the personal plan (`personal=true`). Sorted by `date`, the
+slot's `position` (entries without a slot last), `position`. Not paginated.
 
 **Response `200 OK`:** `{ "data": [MealPlanEntry, …] }`
 
@@ -1659,16 +1906,17 @@ that is not `YYYY-MM-DD`; `404` — `groupId` of a group the caller is not in.
 ### `POST /api/v1/meal-plan/entries`
 
 ```json
-{ "groupId": 4, "date": "2026-12-21", "meal": "dinner", "recipeId": 7, "servings": 2.5 }
+{ "groupId": 4, "date": "2026-12-21", "slotId": 9, "recipeId": 7, "servings": 2.5 }
 ```
-Exactly one of `recipeId` and `text` (trimmed, 1–120 characters). `groupId` omitted or `null` = personal plan.
-Appended at the end of the meal.
+Exactly one of `recipeId` and `text` (trimmed, 1–120 characters), and exactly one of `slotId` (`null` = no slot) and
+`meal`. `groupId` omitted or `null` = personal plan. Appended at the end of the slot.
 
 **Response `201 Created`:** the `MealPlanEntry`.
 
 **Errors:**
 - `422` — both or neither of `recipeId`/`text`, a text outside 1–120 characters, `servings` on a free-text entry or
-  outside the limits, an unknown `meal`.
+  outside the limits, an unknown `meal`, both or neither of `slotId`/`meal`.
+- `422` with `code: "SLOT_NOT_IN_PLAN"` — `slotId` is not a slot of this plan (or does not exist).
 - `422` with `code: "RECIPE_NOT_VISIBLE"` — personal plan: the caller cannot see the recipe (or it does not exist).
 - `422` with `code: "RECIPE_NOT_VISIBLE_TO_GROUP"` — group plan: not every current person of the group can see it.
 - `404` — a group the caller is not in.
@@ -1676,18 +1924,81 @@ Appended at the end of the meal.
 ### `PATCH /api/v1/meal-plan/entries/:id`
 
 ```json
-{ "date": "2026-12-22", "meal": "lunch", "servings": null, "text": "Reste" }
+{ "date": "2026-12-22", "slotId": 8, "servings": null, "text": "Reste" }
 ```
-Every field optional; `servings: null` clears. A changed `date` or `meal` moves the entry to the end of the target
-meal; otherwise it keeps its place. `text` only for free-text entries, `servings` only for recipe entries (`422`).
+Every field optional; `servings: null` clears. `slotId: null` takes the entry out of its slot; `slotId`
+and `meal` together are `422`, without both it stays in its slot. A changed date or slot moves the entry to the end of
+the target slot; otherwise it keeps its place. `text` only for free-text entries, `servings` only for recipe entries (`422`).
 Plan, recipe and kind cannot change: `groupId`, `personal` or `recipeId` in the body is `422` (delete the entry and
 create a new one).
 
-**Response `200 OK`:** the `MealPlanEntry`. **Errors:** `422` as above; `404` — not an entry of the caller's plans.
+**Response `200 OK`:** the `MealPlanEntry`. **Errors:** `422` as above, also `SLOT_NOT_IN_PLAN`; `404` — not an entry
+of the caller's plans.
 
 ### `DELETE /api/v1/meal-plan/entries/:id`
 
 **Response `204 No Content`.** `404` — not an entry of the caller's plans.
+
+### `GET /api/v1/meal-plan/slots`
+
+The slots of all the caller's plans: the personal plan first, then the groups', each in its order.
+
+**Response `200 OK`:** `{ "data": [MealSlot, …] }`
+```json
+{
+  "id": 9, "groupId": 4, "name": "Abend", "icon": "lucide:moon", "color": "#7c3aed", "position": 2,
+  "time": "18:30", "defaultServings": 2.5, "entryCount": 14
+}
+```
+`time` (`HH:MM`, local) and `defaultServings` may be `null`. `entryCount` counts all entries, past ones too.
+
+Every person of a plan manages its slots (#842). Someone else's slot or group is `404`.
+
+### `POST /api/v1/meal-plan/slots`
+
+```json
+{ "groupId": 4, "name": "Kaffee", "icon": "lucide:coffee", "color": "#f59e0b", "time": "15:30", "defaultServings": 2 }
+```
+`groupId` omitted or `null` = personal plan; `time` and `defaultServings` optional. With a `time` the slot is put before
+the first slot with a later one, without a later one or without a `time` at the end.
+
+**Response `201 Created`:** the `MealSlot`.
+
+**Errors:**
+- `422` — `name` (trimmed) not 1–30 characters, `icon` not `lucide:`, `tabler:` or `fluent:` with a name, `color` not
+  `#rrggbb`, `time` not `HH:MM`, `defaultServings` outside 0.01–9999.99.
+- `409` with `code: "SLOT_NAME_TAKEN"` — another slot of this plan has the name, regardless of case.
+- `409` with `code: "TOO_MANY_SLOTS"` — the plan has 12 slots.
+
+### `PATCH /api/v1/meal-plan/slots/:id`
+
+The same fields without `groupId` (`422`), every one optional; `null` clears `time` and `defaultServings`. A new `time`
+places the slot like on creation, once: afterwards the order set by hand counts, and a request without `time`, with
+`null` or with the time the slot already has moves nothing.
+
+**Response `200 OK`:** the `MealSlot`. The `position` of other slots may have changed, too. **Errors:** as above.
+
+### `PUT /api/v1/meal-plan/slots/order`
+
+```json
+{ "groupId": 4, "ids": [9, 7, 8] }
+```
+`ids` must be exactly the slots of the plan, else `409` with `code: "SLOTS_CHANGED"` and nothing changes.
+
+**Response `200 OK`:** `{ "data": [MealSlot, …] }`, the plan's slots in the new order.
+
+### `DELETE /api/v1/meal-plan/slots/:id[?moveTo=8 | ?entries=delete]`
+
+`moveTo` appends the slot's entries to another slot of the plan, day by day in their order; `entries=delete` deletes
+them with the slot. Either happens together with the deletion or not at all.
+
+**Response `204 No Content`.**
+
+**Errors:**
+- `409` with `code: "SLOT_NOT_EMPTY"` — neither parameter and the slot has entries, past ones too.
+- `409` with `code: "LAST_SLOT"` — a plan keeps at least one slot.
+- `422` — `moveTo` is the slot itself or comes together with `entries`; with `code: "SLOT_NOT_IN_PLAN"` when it is not a
+  slot of this plan.
 
 ### `POST /api/v1/meal-plan/copy`
 
@@ -1695,13 +2006,27 @@ create a new one).
 { "groupId": 4, "from": "2026-12-21", "to": "2026-12-27", "targetFrom": "2026-12-28" }
 ```
 Copies the entries from `from` to `to` (both included, at most 31 days) of **one** plan (`groupId` or personal) so
-that `from` lands on `targetFrom`, keeping meal, order, text and servings. The copies are appended after entries
+that `from` lands on `targetFrom`, keeping slot, order, text and servings. The copies are appended after entries
 already in the target days; the original stays as it is. Recipe entries that may no longer be planned in that plan
 (see the table above) are skipped. `createdBy` of the copies is the caller.
 
+Two optional fields (#843):
+
+```json
+{ "groupId": null, "from": "2026-12-21", "to": "2026-12-27", "targetFrom": "2026-12-28",
+  "target": { "groupId": 4 },
+  "assignments": [{ "entryId": 12, "date": "2026-12-30", "slotId": 9 }, { "entryId": 13, "date": "2026-12-28", "slotId": null }] }
+```
+- `target` — copy into another plan, `groupId: null` for the personal one. What may be planned there decides which
+  recipes are skipped. An entry goes to the slot with the same name (regardless of case), without one it has no slot.
+- `assignments` — where single entries go: a day of the target range and a slot of the target plan or `null`. They come
+  before the rule above; entries without one follow it.
+
 **Response `200 OK`:** `{ "data": [new MealPlanEntry, …], "skipped": 1 }`
 
-**Errors:** `422` — more than 31 days or `to` before `from`; `404` — a group the caller is not in.
+**Errors:** `422` — more than 31 days or `to` before `from`; an assignment with a repeated `entryId`, an entry outside
+the copied range or a date outside the target range; with `code: "SLOT_NOT_IN_PLAN"` for a slot of another plan. `404` —
+a group (`groupId` or `target`) the caller is not in. Nothing is copied then.
 
 ---
 
@@ -2363,6 +2688,7 @@ CORS_ALLOWED_ORIGINS=https://app.example.com
 | `PUT`    | `/api/v1/recipes/:id/viewers`         | yes  | Set viewer list                                  |
 | `PUT`    | `/api/v1/recipes/:id/groups`          | yes  | Set editor and viewer groups                     |
 | `DELETE` | `/api/v1/recipes/:id/members/me`      | yes  | Leave a recipe share (editor/viewer)             |
+| `GET`    | `/api/v1/recipes/:id/access`          | yes  | Shared categories passing it on (owner/editor)   |
 | `PUT`    | `/api/v1/recipes/:id/owner`           | yes  | Transfer ownership to an editor                  |
 | `GET`    | `/api/v1/recipes/:id/public-links`    | yes  | List active public links (owner/editor)          |
 | `POST`   | `/api/v1/recipes/:id/public-links`    | yes  | Create public link (owner/editor)                |
@@ -2373,6 +2699,8 @@ CORS_ALLOWED_ORIGINS=https://app.example.com
 | `DELETE` | `/api/v1/recipes/:id/invites/:inviteId` | yes | Revoke invite link (owner/editor)               |
 | `GET`    | `/api/v1/public/invites/:token`       | no   | Preview an invite link (rate limited)            |
 | `POST`   | `/api/v1/invites/:token/accept`       | yes  | Accept an invite link                            |
+| `GET`    | `/api/v1/public/categories/:token`    | no   | Read category via public link (rate limited)     |
+| `GET`    | `/api/v1/public/categories/:token/recipes/:rid` | no | One of its recipes (rate limited)        |
 | `PUT`    | `/api/v1/recipes/:id/ratings/me`      | yes  | Set own rating                                   |
 | `DELETE` | `/api/v1/recipes/:id/ratings/me`      | yes  | Remove own rating                                |
 | `GET`    | `/api/v1/recipes/:id/notes/me`        | yes  | Own private note                                 |
@@ -2380,12 +2708,27 @@ CORS_ALLOWED_ORIGINS=https://app.example.com
 | `GET`    | `/api/v1/recipes/:id/comments`        | yes  | List comments (oldest first, paginated)          |
 | `POST`   | `/api/v1/recipes/:id/comments`        | yes  | Add comment                                      |
 | `DELETE` | `/api/v1/recipes/:id/comments/:cid`   | yes  | Delete comment (author or recipe owner)          |
-| `GET`    | `/api/v1/categories`                  | yes  | List own categories                              |
+| `GET`    | `/api/v1/categories`                  | yes  | List own categories, on request shared ones too  |
 | `POST`   | `/api/v1/categories`                  | yes  | Create category                                  |
 | `PUT`    | `/api/v1/categories/:id`              | yes  | Update category metadata                         |
 | `DELETE` | `/api/v1/categories/:id`              | yes  | Delete category                                  |
-| `PUT`    | `/api/v1/categories/:id/recipes`      | yes  | Set recipes in category                          |
+| `PUT`    | `/api/v1/categories/:id/recipes`      | yes  | Set order and recipes of a category (owner)      |
+| `PUT`    | `/api/v1/categories/:id/recipes/:rid` | yes  | Add a recipe (owner/editor)                      |
+| `DELETE` | `/api/v1/categories/:id/recipes/:rid` | yes  | Remove a recipe (owner, editor own ones)         |
 | `PUT`    | `/api/v1/categories/order`            | yes  | Reorder categories                               |
+| `GET`    | `/api/v1/categories/:id/members`      | yes  | People and groups of a category                  |
+| `PUT`    | `/api/v1/categories/:id/members/:uid` | yes  | Share with a person, change the role (owner)     |
+| `DELETE` | `/api/v1/categories/:id/members/:uid` | yes  | Remove a person (owner)                          |
+| `DELETE` | `/api/v1/categories/:id/members/me`   | yes  | Leave a shared category                          |
+| `PUT`    | `/api/v1/categories/:id/groups/:gid`  | yes  | Share with a group, change the role (owner)      |
+| `DELETE` | `/api/v1/categories/:id/groups/:gid`  | yes  | Remove a group (owner)                           |
+| `PUT`    | `/api/v1/categories/:id/owner`        | yes  | Transfer the category to an editor               |
+| `GET`    | `/api/v1/categories/:id/invites`      | yes  | List active invite links (owner)                 |
+| `POST`   | `/api/v1/categories/:id/invites`      | yes  | Create invite link (owner)                       |
+| `DELETE` | `/api/v1/categories/:id/invites/:iid` | yes  | Revoke invite link (owner)                       |
+| `GET`    | `/api/v1/categories/:id/public-links` | yes  | List active public links (owner)                 |
+| `POST`   | `/api/v1/categories/:id/public-links` | yes  | Create public link (owner)                       |
+| `DELETE` | `/api/v1/categories/:id/public-links/:lid` | yes | Revoke public link (owner)                   |
 | `GET`    | `/api/v1/groups`                      | yes  | List own groups                                  |
 | `GET`    | `/api/v1/groups/:id`                  | yes  | Get one group                                    |
 | `POST`   | `/api/v1/groups`                      | yes  | Create group                                     |
@@ -2396,7 +2739,12 @@ CORS_ALLOWED_ORIGINS=https://app.example.com
 | `POST`   | `/api/v1/meal-plan/entries`           | yes  | Plan a recipe or a free text                     |
 | `PATCH`  | `/api/v1/meal-plan/entries/:id`       | yes  | Move or change an entry                          |
 | `DELETE` | `/api/v1/meal-plan/entries/:id`       | yes  | Delete an entry                                  |
-| `POST`   | `/api/v1/meal-plan/copy`              | yes  | Copy a date range within one plan                |
+| `GET`    | `/api/v1/meal-plan/slots`             | yes  | Slots of all the caller's plans                  |
+| `POST`   | `/api/v1/meal-plan/slots`             | yes  | Create a slot                                    |
+| `PATCH`  | `/api/v1/meal-plan/slots/:id`         | yes  | Change a slot                                    |
+| `PUT`    | `/api/v1/meal-plan/slots/order`       | yes  | Reorder the slots of a plan                      |
+| `DELETE` | `/api/v1/meal-plan/slots/:id`         | yes  | Delete a slot, moving or deleting its entries    |
+| `POST`   | `/api/v1/meal-plan/copy`              | yes  | Copy a date range, also into another plan        |
 | `GET`    | `/api/v1/shopping-lists`              | yes  | Own and group shopping lists with counts         |
 | `POST`   | `/api/v1/shopping-lists`              | yes  | Create a list                                    |
 | `GET`    | `/api/v1/shopping-lists/:id`          | yes  | List with items (ETag/304 for polling)           |
