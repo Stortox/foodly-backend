@@ -16355,7 +16355,7 @@ mod meal_plan {
         let body = json!({ "name": "Einkauf" });
         let (_, list) = call(&app, &anna, "POST", "/shopping-lists", Some(body)).await;
         let items = format!("/shopping-lists/{}/items", list["id"]);
-        for round in 0..5 {
+        for round in 0..10 {
             let (_, slot) = add_slot(&app, &anna, new_slot(&format!("Neu {round}"))).await;
             let mut wanted = Vec::new();
             for n in 0..8 {
@@ -16370,7 +16370,12 @@ mod meal_plan {
             let (status, body) = call(&app, &anna, "POST", &items, first).await;
             assert_eq!(status, StatusCode::OK, "{body}");
             wanted.reverse();
-            let path = format!("/meal-plan/slots/{}?entries=delete", slot["id"]);
+            let whole_slot = format!("/meal-plan/slots/{}?entries=delete", slot["id"]);
+            let path = if round % 2 == 0 {
+                whole_slot.clone()
+            } else {
+                format!("/meal-plan/{}", wanted[0]["mealPlanEntryId"])
+            };
             let again = Some(json!({ "items": wanted }));
             let (added, deleted) = tokio::join!(
                 call(&app, &anna, "POST", &items, again),
@@ -16383,6 +16388,11 @@ mod meal_plan {
                 "{}",
                 added.1
             );
+            // A plan has at most 12 slots.
+            if round % 2 == 1 {
+                let (status, _) = call(&app, &anna, "DELETE", &whole_slot, None).await;
+                assert_eq!(status, StatusCode::NO_CONTENT);
+            }
         }
     }
 

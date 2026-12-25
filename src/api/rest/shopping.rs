@@ -5,8 +5,8 @@
 //! Adding items merges on the server: an open item with the same catalog
 //! ingredient and the same unit, or a unit of the same dimension (g/kg,
 //! ml/l), is summed up and gets the new source. Every write locks the list
-//! row first, so two people adding the same ingredient at once still end up
-//! with one item.
+//! row before reading or changing its items, so two people adding the same
+//! ingredient at once still end up with one item.
 //!
 //! `GET /shopping-lists/{id}` answers `If-None-Match` with the list's
 //! `version` (kept current by triggers, migration 028) without building the
@@ -700,7 +700,12 @@ async fn add_items(
 
     let mut conn = state.pool.get().await?;
     conn.transaction::<_, AppError, _>(async move |conn| {
-        // The entries before the list and by id, as deleting plan entries does (`delete_entries`).
+        // Recipes, entries, list, each by id: deleting a recipe or plan entries (`delete_entries`)
+        // locks in this order, too.
+        diesel::sql_query("SELECT id FROM recipes WHERE id = ANY($1) ORDER BY id FOR KEY SHARE")
+            .bind::<Array<BigInt>, _>(items.iter().filter_map(|i| i.recipe_id).collect::<Vec<_>>())
+            .execute(conn)
+            .await?;
         diesel::sql_query(
             "SELECT id FROM meal_plan_entries WHERE id = ANY($1) ORDER BY id FOR KEY SHARE",
         )

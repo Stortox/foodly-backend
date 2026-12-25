@@ -633,11 +633,15 @@ async fn delete_entry(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Deletes entries the transaction has locked (by id). That clears them from the
-/// sources of shopping list items, which bumps those lists' versions. So the
-/// lists are locked first, after the entries like when items are added, or both
-/// at the same moment would deadlock.
+/// Deletes entries. That clears them from the sources of shopping list items,
+/// which bumps those lists' versions. So both are locked first, in the order in
+/// which adding items does it, or the two at the same moment would deadlock.
 pub async fn delete_entries(conn: &mut AsyncPgConnection, ids: &[i64]) -> Result<(), AppError> {
+    // As strong as the deletion needs it: waiting for that later would be too late.
+    diesel::sql_query("SELECT id FROM meal_plan_entries WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+        .bind::<Array<BigInt>, _>(ids)
+        .execute(conn)
+        .await?;
     diesel::sql_query(
         "SELECT l.id FROM shopping_lists l
          WHERE l.id IN (SELECT i.list_id FROM shopping_list_items i
