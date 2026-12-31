@@ -81,14 +81,13 @@ CREATE INDEX idx_refresh_tokens_family ON refresh_tokens(family_id);
 ```sql
 CREATE TABLE tags (
     id   TEXT PRIMARY KEY,   -- name, or name~icon for a variant (e.g. 'Vegan~fluent:1f331', 031)
-    svg  TEXT,               -- hash/filename of an operator SVG icon; NULL = none
     name TEXT NOT NULL,      -- 031: what is shown and searched
-    icon TEXT,               -- 031: icon ref (lucide:/tabler:/fluent:/svg:) or NULL
+    icon TEXT,               -- 031: icon ref (lucide:/tabler:/fluent:) or NULL
     CHECK (id = name || coalesce('~' || icon, ''))   -- 031
 );
 ```
 
-> Tags are free and global: curated ones (with an icon) plus every tag a recipe save created, in the canonical spelling
+> Tags are free and global: every tag a recipe save created, in the canonical spelling
 > (#714, see `02_API_Design.md`). `id = name` is a deliberate simplification — see Open Questions in 03_Data_Models.md
 > for the renaming caveat.
 >
@@ -112,7 +111,7 @@ CREATE TABLE tags (
 > **030 (tag tokens, Foodly-FE #762):** no SQL file; a one-off in Rust after 029 (`rewrite_stored_tag_tokens` in
 > `src/db/mod.rs`, claim `030_tag_tokens`). 029 renamed the tags but not the tokens `{Tag}`/`{!Tag}` in recipe texts,
 > so these are rewritten to the existing ids with the same `rewrite_tag_tokens` that recipe saves use: `recipes.name`,
-> `time_display`, `size_text`, `size_note`, each element of `notes`, `sections.name`, `steps.text`,
+> `size_text`, `size_note`, each element of `notes`, `sections.name`, `steps.text`,
 > `recipe_ingredients.text`/`amount`/`amount_prefix`/`unit`/`display_name` and `recipe_notes.text`. Changed rows
 > bump the recipe's `sync_version` (025 triggers; for personal notes, which have no trigger, the step bumps it
 > itself); `updated_at` of recipes and notes stays. The log names the number of changed rows per column.
@@ -131,8 +130,21 @@ CREATE TABLE tags (
 >    names the renamed tags and the changed rows per column.
 >
 > `TAG_MIGRATION_DRY_RUN=1` on a start runs and logs all of it, then rolls it back including the claim (dry run); the
-> next start without it migrates. Once 032 is claimed, a dry run does nothing and logs nothing. The `tag-icon` CLI is gone: icons come with the variant, `svg:` variants only from
-> this migration.
+> next start without it migrates. A step that is already claimed does nothing and logs
+> nothing in a dry run; 040 below follows the same switch. The `tag-icon` CLI is gone: icons come with the variant.
+>
+> **040 (operator icons removed, Foodly-FE #969):** no SQL file; a one-off in Rust after 032 (`remove_svg_tags` in
+> `src/db/mod.rs`, claim `040_remove_svg_tags`), in one transaction:
+> 1. Every tag with an `svg:` icon becomes its name without an icon (`Portionen~svg:<hash>` → `Portionen`), or is merged
+>    into the tag that already has this name (case-insensitively). Recipes keep the tag. Each step is logged.
+> 2. The old id goes into `tag_aliases`; aliases that pointed to it follow, so 032's `portionen` now names `Portionen`.
+> 3. All tag tokens are rewritten as in 032.
+> 4. The column `tags.svg` (hash of the icon file) is dropped. The icon files stay on disk.
+>
+> 002 still creates `svg` on a new database, where 029 and 032 may read it before 040 drops it. 018 runs on every start and
+> 029/032 run again when their claim is deleted, so all three read it as `to_jsonb(tags) ->> 'svg'`, which is NULL without
+> the column. `TAG_MIGRATION_DRY_RUN=1` covers 040 as well, but if 032 is not done yet either, the log misses the variants
+> 032 would create. Going back to an older version needs a backup.
 
 ### `tag_aliases`
 
@@ -143,9 +155,9 @@ CREATE TABLE tag_aliases (
 );
 ```
 
-> Old ids of renamed tags (032, later #696). Recipe saves replace a `tags` entry whose key is an alias by `new_id`
+> Old ids of renamed tags (032, 040, later #696). Recipe saves replace a `tags` entry whose key is an alias by `new_id`
 > before resolving it, and the token rewrite maps alias keys to `new_id` (an alias wins over a tag with the same key).
-> `GET /tags/:id/icon` falls back to the alias for an old id. A rename of the target follows by cascade; deleting a
+> A rename of the target follows by cascade; deleting a
 > target is refused, so a merge moves its aliases first (`merge_tags`).
 
 ---
@@ -240,7 +252,7 @@ That covers editor uploads that were never saved (discarded edits, discarded cop
 conflicts), images removed from a recipe and images of deleted recipes, unless a copy (`POST /recipes/:id/copy`,
 `POST /recipes/from-public-link`) still references them. Each image goes in its own
 transaction (row, and with it `image_uploaders` by cascade); the file is removed after the commit, under
-the hash lock and only if no `images` row, profile picture or tag icon (`tags.svg`) uses the hash.
+the hash lock and only if no `images` row or profile picture uses the hash.
 `uploaded_at` is refreshed by every upload of the bytes (re-uploading known bytes included). Triggers append
 to `image_releases` whenever a `recipe_images` row is deleted (every save replaces the gallery, so each save
 logs its gallery images; recipe deletes cascade), a recipe's main image changes or the recipe is deleted,
@@ -288,7 +300,6 @@ CREATE TABLE recipes (
     owner_id         BIGINT      NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     name             TEXT        NOT NULL,
     source           TEXT,
-    time_display     TEXT,                        -- human-readable (e.g. "45 min {Kochzeit}")
     work_minutes     INT,
     overall_minutes  INT,
     size_number      NUMERIC(6,2) CHECK (size_number > 0), -- editable portion count (2.5); NULL = fixed descriptor (026)
@@ -297,7 +308,6 @@ CREATE TABLE recipes (
     main_image_id    BIGINT      REFERENCES images(id) ON DELETE SET NULL,
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
-    nutrition        JSONB,                                -- per serving, NULL = none (009)
     sync_version     BIGINT      NOT NULL DEFAULT 1,       -- 025, delta sync, maintained by triggers
     size_note        TEXT                                  -- TagText reference size or form, display only (026)
 );
@@ -307,6 +317,12 @@ CREATE INDEX idx_recipes_main_image ON recipes(main_image_id);  -- 017, orphan c
 ```
 
 > `updated_at` is bumped only on **content** changes (name, sections, ingredients, etc.) — not on permission/sharing changes.
+
+> 039 (Foodly-FE #968) dropped `time_display` (free-text time) and `nutrition` (JSONB per serving). A non-blank time became
+> the first note, `Zeit: <text>`. These recipes, and only these, got a new `sync_version` and `updated_at`, so an edit begun
+> before gets `409 STALE_RECIPE` instead of overwriting the note. Stored nutrition values were discarded.
+> 004 still creates `time_display` on a new database and 039 drops it in the same start. No later step may read either column,
+> as every migration runs on every start. Older versions of the backend need the columns, so going back needs a backup.
 
 > `sync_version` (025, Foodly-FE #624) grows with every change visible in `GET /recipes/:id` for any user, maintained
 > only by triggers so no write path can forget it:
@@ -914,7 +930,6 @@ erDiagram
         bigint owner_id FK
         text name
         text source
-        text time_display
         int work_minutes
         int overall_minutes
         numeric size_number
@@ -978,7 +993,6 @@ erDiagram
 
     tags {
         text id PK
-        text svg
     }
 
     tag_aliases {
@@ -1138,8 +1152,7 @@ src/db/migrations/
 ├── 006_add_access_since.sql      -- ALTER: added_at on recipe_editors / recipe_viewers (upgrade path)
 ├── 007_invite_codes.sql          -- invite_codes
 ├── 008_default_favorites.sql     -- data_migrations; one-off: "Favoriten" for users without categories
-├── 009_recipe_nutrition.sql      -- ALTER: recipes.nutrition JSONB
-│   …
+│   …                           -- (009, recipes.nutrition, was removed with 039)
 ├── 014_ingredient_catalog.sql    -- ALTER ingredients (plural, category, …), ingredient_aliases, ingredient_unit_weights
 ├── 015_ingredient_starter_list.sql -- generated starter list of catalog ingredients
 ├── 016_rating_quarters.sql       -- user_ratings.rating (1–5) → rating_quarters (4–20), values × 4, once
@@ -1160,7 +1173,9 @@ src/db/migrations/
 ├── 035_shopping_list_shares.sql  -- shopping_list_item_sources.amount/unit, shopping_list_items.manual filled once (#886)
 ├── 036_shared_categories.sql     -- user_category_members/_groups/_positions, user_category_recipes.added_by/added_at, recipe_access with categories (#870)
 ├── 037_category_public_links.sql -- category_public_links (#872)
-└── 038_meal_slots.sql            -- meal_slots, default_meal_slots, meal_plan_entries.slot_id (#841)
+├── 038_meal_slots.sql            -- meal_slots, default_meal_slots, meal_plan_entries.slot_id (#841)
+├── 039_drop_recipe_time_nutrition.sql -- recipes.time_display → first note, then drops it and recipes.nutrition (#968)
+└── (040, tags.svg, is Rust only: remove_svg_tags in src/db/mod.rs, #969)
 ```
 
 CHECK constraints that may change later (e.g. the ingredient category list in 014) are dropped and re-added on every

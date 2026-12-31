@@ -375,7 +375,8 @@ The upload is also registered in the `images` table (`owner_id` = the user), so 
 It counts against the storage quota (the bytes of a previous picture that will be deleted count as free, so a swap
 works at the quota) and is rate limited like `POST /images`. The previous picture (image row and file)
 is deleted unless it is still in use: another user's profile picture, a recipe image, or an image someone else owns or
-uploaded too. A previous picture kept only because someone else uploaded it too is then removed by the orphan
+uploaded too. A legacy picture without an `images` row keeps its file, because nothing tells who else uses it (the
+server logs that). A previous picture kept only because someone else uploaded it too is then removed by the orphan
 cleanup once the grace period has passed (see `POST /api/v1/images`).
 
 **Response `200 OK`:**
@@ -536,7 +537,7 @@ Search and list recipes accessible to the authenticated user (owned + shared as 
       "tags": ["Hauptgericht", "Italienisch"],
       "source": "https://example.com/bolognese",
       "rating": [{ "user": 1, "rating": 5.0 }, { "user": 3, "rating": 4.25 }],
-      "time": "45 min",
+      "time": null,
       "workMinutes": 20,
       "overallMinutes": 45,
       "sizeNumber": 4,
@@ -563,7 +564,7 @@ Search and list recipes accessible to the authenticated user (owned + shared as 
 
 > **`categoryShare`** (preview and detail, Foodly-FE #870): the highest role, `"editor"` or `"viewer"`, that [shared categories](#shared-categories) pass on for this recipe, to anyone; `null` when none passes it on. The same for every user, and it never names the category.
 
-> **`syncVersion`** (preview and detail, Foodly-FE #624): a counter that grows with **every** change visible in `GET /recipes/:id` for any user: content (`PUT`, incl. tags, sections, ingredients, steps, nutrition, source, images and main image), ratings of any user (set and delete), editors and viewers (set, leave via `members/me`), group shares, everything that can change `categoryShare` (it may also grow when the value stays the same), ownership transfer, and the shared rows the detail shows by reference (catalog name of a linked ingredient, image name). It can grow by more than one per request; compare for equality only. It does **not** change for per-user data outside the detail (personal notes, comments, categories that are not shared, the order within a category, public links) nor for `myRole`/`myAccessSince` (see `GET /recipes/sync-state`). `updatedAt` stays the content timestamp: ratings and shares do not move it, so the conflict check (`baseUpdatedAt`) is unaffected. Existing recipes start at 1.
+> **`syncVersion`** (preview and detail, Foodly-FE #624): a counter that grows with **every** change visible in `GET /recipes/:id` for any user: content (`PUT`, incl. tags, sections, ingredients, steps, source, images and main image), ratings of any user (set and delete), editors and viewers (set, leave via `members/me`), group shares, everything that can change `categoryShare` (it may also grow when the value stays the same), ownership transfer, and the shared rows the detail shows by reference (catalog name of a linked ingredient, image name). It can grow by more than one per request; compare for equality only. It does **not** change for per-user data outside the detail (personal notes, comments, categories that are not shared, the order within a category, public links) nor for `myRole`/`myAccessSince` (see `GET /recipes/sync-state`). `updatedAt` stays the content timestamp: ratings and shares do not move it, so the conflict check (`baseUpdatedAt`) is unaffected. Existing recipes start at 1.
 
 **Errors:**
 - `400 Bad Request` — malformed query string (`page` / `limit` not integers), or a request body that is not valid JSON syntax. Both are rejected by the axum extractors before the handler runs.
@@ -591,7 +592,7 @@ Get a single recipe with **full data** including sections, ingredients, steps, n
   "tags": ["Hauptgericht", "Italienisch"],
   "source": "https://example.com/bolognese",
   "rating": [{ "user": 1, "rating": 5.0 }, { "user": 3, "rating": 4.25 }],
-  "time": "45 min",
+  "time": null,
   "workMinutes": 20,
   "overallMinutes": 45,
   "sizeNumber": 4,
@@ -642,7 +643,6 @@ Get a single recipe with **full data** including sections, ingredients, steps, n
       ]
     }
   ],
-  "nutrition": { "kcal": 650, "fat": 22, "carbs": 80, "protein": 30, "salt": 2.1 },
   "createdAt": "2026-01-10T12:00:00+00:00",
   "updatedAt": "2026-03-15T09:30:00+00:00",
   "syncVersion": 7,
@@ -651,8 +651,10 @@ Get a single recipe with **full data** including sections, ingredients, steps, n
 }
 ```
 
-> `rating` lists every user's rating (preview and detail), ordered by user id. `nutrition` (per serving) is only part
-> of the detail, `null` when the recipe has none.
+> `rating` lists every user's rating (preview and detail), ordered by user id.
+
+> `time` (preview, detail and the public views) is always `null`: the free-text time is gone (Foodly-FE #968), but older
+> apps crash without the field. It goes away with Foodly-FE #974.
 
 **Errors:**
 - `404 Not Found` — recipe does not exist.
@@ -691,7 +693,6 @@ Create a new recipe. The authenticated user becomes the `owner`.
   "name": "Neues Rezept",
   "tags": ["Hauptgericht"],
   "source": null,
-  "time": null,
   "workMinutes": null,
   "overallMinutes": null,
   "sizeNumber": 4,
@@ -719,8 +720,8 @@ Create a new recipe. The authenticated user becomes the `owner`.
 }
 ```
 
-> `nutrition` is optional: `{ "kcal", "fat", "carbs", "protein", "sugar"?, "saturatedFat"?, "fiber"?, "salt"? }` or `null`. All values
-> are numbers `>= 0`, otherwise `422`; unknown keys are dropped. On create a missing field means none.
+> `time` and `nutrition`, which older apps still send, are ignored in any form (create, update and copy; Foodly-FE #968),
+> like every unknown field.
 
 > Note: In the create/update request, `ingredient` is just the `IngredientId` (a number) or `null`. The server expands it to `{ id, name }` in responses.
 
@@ -756,7 +757,7 @@ Create a new recipe. The authenticated user becomes the `owner`.
   ingredient, or one on a free-text line (see above; also for `PUT` and copy with a body).
 
 > **Field limits** (create and update, `422` with a message naming the field): `name` at most 200
-> characters; `source`, `time`, `sizeText`, `sizeNote`, every `notes` entry, section `name`, every step and every
+> characters; `source`, `sizeText`, `sizeNote`, every `notes` entry, section `name`, every step and every
 > ingredient `text`/`amount`/`amountPrefix`/`unit`/`displayName` at most 10 000 characters; at most 100 steps and
 > 200 ingredients summed across all sections; at most 100 sections, 100 notes and 100 tags of at most
 > 200 characters each.
@@ -773,9 +774,9 @@ Create a new recipe. The authenticated user becomes the `owner`.
 > normalized first (trimmed, inner whitespace collapsed to one space, one leading `#` removed) and matched
 > **case-insensitively**: `" meal  prep"`, `"#Meal Prep"` and `"MEAL PREP"` all store the existing id
 > `"Meal prep"` in its existing spelling. A **new** tag is created in its canonical spelling (below), so the spelling
-> no longer depends on who saved first; a curated tag (with an icon) keeps the admin's name. Spellings of the same
+> no longer depends on who saved first; a tag an operator once named (it had an icon file until 040) keeps that name. Spellings of the same
 > tag within one payload collapse to one entry. An entry that matches an existing tag as sent (case-insensitively) keeps
-> that tag even if it is not in normalized form (a curated tag such as `"BBQ  & Grill"`; since 029 every other tag is canonical). `422` for an entry that is empty after normalizing, or a new tag
+> that tag even if it is not in normalized form (an operator's tag such as `"BBQ & Grill"`; since 029 every other tag is canonical). `422` for an entry that is empty after normalizing, or a new tag
 > longer than **40** characters (existing longer tags stay usable).
 
 > **Canonical tag spelling** (Foodly-FE #714, „Satzanfang groß, Rest klein“; `canonical_tag_name` in
@@ -786,7 +787,7 @@ Create a new recipe. The authenticated user becomes the `owner`.
 >    more than one character (`ß`).
 >
 > There is **no exception for abbreviations** (owner decision on #714): `BBQ` → `Bbq`, `REIS` → `Reis`. Tags in
-> capitals exist only as curated tags (with an icon), which keep the admin's name.
+> capitals exist only where an operator named them before #764; they kept that name when 040 removed their icon.
 >
 > | Input | Canonical | Input | Canonical |
 > |---|---|---|---|
@@ -800,7 +801,7 @@ Create a new recipe. The authenticated user becomes the `owner`.
 >
 > An existing tag is matched case-insensitively and keeps its spelling; a save never renames a tag. Migration 029
 > renamed every existing tag without an icon to its canonical spelling once (see `04_Database_Layout.md`), so after it
-> every tag is canonical or curated.
+> every tag is canonical or was named by an operator.
 
 > **Tag variants** (Foodly-FE #763, #695): a tag is a name plus an optional icon, its id is `name` or `name~icon`
 > (`"Vegan~fluent:1f331"`). `tags` takes ids; each entry is resolved like this:
@@ -812,26 +813,26 @@ Create a new recipe. The authenticated user becomes the `owner`.
 >    otherwise the canonical spelling: `vegan~fluent:1f331` with an existing `Vegan` → `Vegan~fluent:1f331`,
 >    `#vegan~fluent:1f331` → `Vegan~fluent:1f331`, `123~lucide:leaf` stays.
 >
-> `422` for a new variant whose ref does not match `^(lucide|tabler|fluent):[a-z0-9-]{1,64}$`, for an `svg:` ref
-> (those exist only from operator icons), and for a `~` in the name (`Foo~bar` and `a~b~lucide:leaf` when they are not
+> `422` for a new variant whose ref does not match `^(lucide|tabler|fluent):[a-z0-9-]{1,64}$`, and for a `~` in the name (`Foo~bar` and `a~b~lucide:leaf` when they are not
 > existing ids). There is no icon catalog in the backend: a ref is only checked syntactically.
 >
 > **Aliases** (Foodly-FE #764): before step 1, an entry that is the old id of a renamed tag (`tag_aliases`, matched
 > normalized and case-insensitively) is replaced by the tag's current id, so old clients, the offline queue and drafts
-> cannot bring a renamed tag back: `"Portionen"` stores `"Portionen~svg:<hash>"` after migration 032, no new
-> `Portionen` is created. Since 032 no id contains a `~` other than the icon separator.
+> cannot bring a renamed tag back: `"A~b"` stores `"A-b"` after migration 032. An entry `Name~svg:<64 hex>` without an
+> alias (the operator icons of earlier versions, removed with 040, Foodly-FE #969) counts as `Name`. Since 032 no id
+> contains a `~` other than the icon separator.
 
 > **Tag tokens in texts** (create, update and copy, Foodly-FE #762): the FE renders `{Tag}` and `{!Tag}` in TagText
 > fields as tag chips and matches the id exactly. A save therefore rewrites every token whose name matches **exactly
 > one** existing tag (normalized and case-insensitive as above) to that tag's id: `{eigene  kreation}` →
 > `{Eigene kreation}`, `{!WIP}` → `{!Wip}`. The `!` stays; unknown tokens (`{Gibtsnicht}`), braces without a tag and all
-> text outside the braces stay unchanged. Tags the same save creates count. Fields: `name`, `time`, `sizeText`,
+> text outside the braces stay unchanged. Tags the same save creates count. Fields: `name`, `sizeText`,
 > `sizeNote`, each of `notes`, and per section `name`, `steps`, and per ingredient `text`, `amount`, `amountPrefix`,
 > `unit`, `displayName`; the response shows the rewritten texts. Personal notes (`PUT /notes/me`) are rewritten the same
 > way. Migration 030 rewrote the stored texts once (see `04_Database_Layout.md`). Token syntax as in the FE:
 > `\{(!?)([^{}]+)\}`; the function is `rewrite_tag_tokens` in `src/services/tag_tokens.rs`. Old ids of renamed tags
-> (`tag_aliases`, #764) are rewritten to the new id: `{Portionen}` → `{Portionen~svg:<hash>}`; an alias wins over a tag
-> with the same key (normalized, case-insensitive id). Migration 032 rewrote the stored texts with the aliases once more.
+> (`tag_aliases`, #764) are rewritten to the new id: `{A~b}` → `{A-b}`; an alias wins over a tag
+> with the same key (normalized, case-insensitive id). Migrations 032 and 040 rewrote the stored texts with the aliases once more.
 
 ---
 
@@ -839,8 +840,7 @@ Create a new recipe. The authenticated user becomes the `owner`.
 
 Full update of a recipe. Replaces the entire recipe content. Requires `owner` or `editor` role.
 
-**Request:** *(same shape as `POST /recipes`, all fields required — except `nutrition`: if the field is missing the
-stored value stays, `null` clears it.)* Plus an optional field:
+**Request:** *(same shape as `POST /recipes`, all fields required.)* Plus an optional field:
 
 | Field           | Type                  | Notes                                                                                   |
 |-----------------|-----------------------|-----------------------------------------------------------------------------------------|
@@ -855,7 +855,7 @@ stored value stays, `null` clears it.)* Plus an optional field:
 - `409 Conflict` — code `STALE_RECIPE`: `baseUpdatedAt` differs from the recipe's current `updatedAt` (someone
   saved in between). Checked after 403/404, under a row lock, so of two concurrent saves with the same base only
   one succeeds. The client should reload the recipe and let the user redo or merge the change.
-- `422 Unprocessable` — validation failure (empty name, negative `nutrition` value, an image the caller may not
+- `422 Unprocessable` — validation failure (empty name, an image the caller may not
   use — see `POST /recipes`, etc.).
 
 ---
@@ -877,7 +877,7 @@ Delete a recipe. Requires `owner` role.
 Create a personal copy of a recipe. The authenticated user becomes the owner of the copy; `editors` and `viewers` are empty on the new copy; ratings, personal notes (`/notes/me`) and category assignments are not copied. Requires at least `viewer` access on the source recipe.
 
 **Request:** one of
-- *(empty body, with or without `Content-Type`)* — copies the source 1:1 (incl. `nutrition`, images and each line's
+- *(empty body, with or without `Content-Type`)* — copies the source 1:1 (incl. images and each line's
   `displayName`; free-text lines are not auto-linked) and appends ` (Copy)` to the name.
 - *(same shape as `POST /recipes`)* — creates the recipe from the body as is (name without suffix), e.g. the
   source edited in the client before saving. Validation, field limits, `displayName` and auto-linking as for
@@ -901,7 +901,7 @@ the copy and no access to the original.
 `{ "categoryToken": "q5Yv…", "recipeId": 12 }` for a recipe a [public link to a category](#public-category-links) shows.
 
 The copy has the content [`GET /public/recipes/:token`](#get-apiv1publicrecipestoken) shows, under exactly the same name
-(no ` (Copy)`): sections, ingredients with their catalog link and `displayName`, tags, nutrition, images, source, notes.
+(no ` (Copy)`): sections, ingredients with their catalog link and `displayName`, tags, images, source, notes.
 Shares, ratings, comments and personal notes are not copied. The original stays unchanged. The copy references the same
 images, so they stay when the original is deleted.
 As with every save, `{…}` tag tokens in texts take the spelling of the stored tag.
@@ -1152,7 +1152,6 @@ Revokes a link (sets its `revoked_at`); from then on it answers `410`. Revoking 
   "mainImage": { "id": 3, "hash": "ab12…", "name": null },
   "images": [],
   "sections": [ { "id": 1, "name": "Gemüse", "ingredients": [ … ], "steps": ["Schneiden", "Backen"] } ],
-  "nutrition": null,
   "updatedAt": "2026-12-16T10:00:00+00:00"
 }
 ```
@@ -2283,9 +2282,8 @@ Global, read-only catalogs. The frontend loads these once at startup (`CatalogPr
 
 ### `GET /api/v1/tags`
 
-Without `q`: the tags with an operator SVG (`svg`, the `svg:` variants since migration 032, always listed, because
-texts such as `{Portionen~svg:…}` use them without a recipe tag) and the tags on recipes the user can see as owner, editor or viewer; tags only on other people's private
-recipes are not listed, so the list stays small. Unused tags without an SVG drop out. Every variant (#763) is its own
+Without `q`: the tags on recipes the user can see as owner, editor or viewer; tags only on other people's private
+recipes are not listed, so the list stays small. Unused tags, also those only used in texts, drop out. Every variant (#763) is its own
 entry.
 
 With `q` (Foodly-FE #694, option A): a **search over all tags of all users**, visible or not, for the tag picker.
@@ -2294,7 +2292,7 @@ against the normalized tag `name`, never the icon ref (`fluent` finds nothing): 
 then names that contain it; within each, by `recipeCount` desc, then `id`. All variants of a name are found, each with
 its own counts. `limit` (default 10, 1–50, otherwise `422`) caps the results; `sort` is ignored. An empty `q` is the
 plain list. `limit` only applies to the search and `sort` only to the plain list (an invalid `sort` is `422` there).
-Unused tags are not found, also those with an SVG (since #763).
+Unused tags are not found.
 
 **Query:** `q`, `limit` (see above); `sort` — `name` (default, by `id`) or `usage` (`ownCount` desc, then
 `recipeCount` desc, then `id`).
@@ -2304,15 +2302,14 @@ Unused tags are not found, also those with an SVG (since #763).
 {
   "data": [
     { "id": "Hauptgericht", "name": "Hauptgericht", "icon": null, "svg": null, "recipeCount": 12, "ownCount": 5 },
-    { "id": "Vegan~fluent:1f331", "name": "Vegan", "icon": "fluent:1f331", "svg": null, "recipeCount": 3, "ownCount": 1 },
-    { "id": "Portionen~svg:ab12…", "name": "Portionen", "icon": "svg:ab12…", "svg": "ab12…", "recipeCount": 0, "ownCount": 0 }
+    { "id": "Vegan~fluent:1f331", "name": "Vegan", "icon": "fluent:1f331", "svg": null, "recipeCount": 3, "ownCount": 1 }
   ]
 }
 ```
 
 > `tag.id` is `name` or `name~icon` (#763), unique case-insensitively. Show, search and compare `name`, never the id.
-> `icon` is the ref (`lucide:…`, `tabler:…`, `fluent:…`, `svg:…` for the operator icons, #764) or `null`. `svg` is a hash/filename of an
-> operator icon SVG (`GET /tags/:id/icon`), or `null`. The numbers are global, like hashtags (Foodly-FE #694), in the list and the search:
+> `icon` is the ref (`lucide:…`, `tabler:…`, `fluent:…`) or `null`. `svg` is always `null` (Foodly-FE #969): older
+> apps would load every icon from the removed `GET /tags/:id/icon` if it were missing. It goes away with Foodly-FE #974. The numbers are global, like hashtags (Foodly-FE #694), in the list and the search:
 > `recipeCount` counts **all** recipes with this tag, whether or not the user can see them; `ownCount` the user's own
 > among them. Only names and numbers are shown, never which recipes or whose. Tags are created by recipe saves (see
 > [`POST /api/v1/recipes`](#post-apiv1recipes)) in the canonical spelling (#714); another spelling of an existing tag
@@ -2418,32 +2415,6 @@ If the image is still referenced (a user's profile picture, a recipe main image,
 **Errors:**
 - `401 Unauthorized` — missing or invalid access token.
 - `404 Not Found` — no image with this hash **or** the caller is not the owner.
-
----
-
-### `GET /api/v1/tags/:id/icon`
-
-Retrieve a tag's SVG icon by tag ID. Returns the raw SVG. Only available for tags where `svg` is non-null.
-
-**Response `200 OK`:** *(raw SVG data)*
-
-**Headers:**
-```
-Content-Type: image/svg+xml
-Cache-Control: public, max-age=86400
-X-Content-Type-Options: nosniff
-Content-Security-Policy: sandbox; default-src 'none'
-```
-
-**Errors:**
-- `404 Not Found` — tag has no icon.
-
-> An old id of a renamed tag (`tag_aliases`, #764) serves the icon of the tag it became, so `/tags/Portionen/icon`
-> from an old client still works after migration 032.
-
-> Only the `svg:` variants (the operator icons of earlier versions, migration 032) have a file; there is no upload
-> endpoint, and other variants carry their icon in the id (`lucide:`, `tabler:`, `fluent:`).
-> `PUT /tags/:id/icon` answers `405` (`401` without a token).
 
 ---
 
@@ -2776,7 +2747,6 @@ CORS_ALLOWED_ORIGINS=https://app.example.com
 | `GET`    | `/api/v1/admin/ingredient-texts`      | admin | Free-text ingredient lines, aggregated           |
 | `GET`    | `/api/v1/admin/ingredient-usage`      | admin | Lines and recipes per catalog entry              |
 | `GET`    | `/api/v1/tags`                        | yes  | List tags (or search all with `q`), global counts |
-| `GET`    | `/api/v1/tags/:id/icon`               | yes  | Get tag SVG icon                                 |
 | `GET`    | `/api/v1/ingredients`                 | yes  | List ingredient catalog                          |
 | `POST`   | `/api/v1/images`                      | yes  | Upload image (records owner)                     |
 | `GET`    | `/api/v1/images/:hash`                | no   | Get image by hash (public, cacheable)            |

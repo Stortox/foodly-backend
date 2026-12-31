@@ -54,7 +54,7 @@
 | `tags`           | `TagId[]`         | Array of tag IDs (= tag names).                                                 |
 | `source`         | `string \| null`  | URL or freetext source attribution.                                             |
 | `rating`         | `{ user: UserId, rating: number }[]` | Every user's rating (1.00–5.00 in 0.25 steps), ordered by user id; in previews and full responses. |
-| `time`           | `string \| null`  | Human-readable time string (may contain `{tagId}` tokens).                      |
+| `time`           | `null`            | Always `null` (Foodly-FE #968), kept for older apps until #974. Ignored on write. |
 | `workMinutes`    | `int \| null`     | Active working time in minutes (for filtering).                                 |
 | `overallMinutes` | `int \| null`     | Total time including waiting (for filtering).                                   |
 | `sizeNumber`     | `number \| null`  | Editable portion count, up to two decimals (e.g. `3` for "3 Portionen", `2.5`). `null` = fixed descriptor. |
@@ -64,14 +64,9 @@
 | `mainImage`      | `ImageRef \| null` | Hero image for list thumbnail / detail header. `null` = none.                   |
 | `images`         | `ImageRef[]`      | Additional gallery images (does not include `mainImage`).                       |
 | `sections`       | `Section[]`       | *(Embedded in full responses; omitted in list previews.)*                       |
-| `nutrition`      | `Nutrition \| null` | Per serving. Full responses only; `null` = none. Optional on write (see below). |
 | `createdAt`      | `timestamp`       | Recipe creation date.                                                           |
 | `updatedAt`      | `timestamp`       | Last **content** update (not sharing/permission changes).                       |
 | `syncVersion`    | `number`          | Grows with every change visible in the detail for any user (content, ratings, shares, owner). Compare for equality. |
-
-> **Nutrition.** `{ kcal, fat, carbs, protein, sugar?, saturatedFat?, fiber?, salt? }`, all numbers `>= 0` (grams, `kcal` in kcal),
-> stored as `recipes.nutrition JSONB`. On `PUT` a missing `nutrition` field keeps the stored value and `null` clears
-> it; on `POST` a missing field means none. Copies take it over.
 
 > **Images on read vs. write.** `Recipe` and `RecipePreview` responses embed expanded image references —
 > `mainImage: { id, hash, name } | null` and `images: [{ id, hash, name }]` — so the frontend can build the serve URL
@@ -171,8 +166,8 @@ the `name` (so the frontend can render without fetching the catalog).
 |---------------|------------------|------------------------------------------------------------------------------|
 | `id`          | `TagId` (string) | `name` without an icon, `name~icon` with one (#763, e.g. `"Vegan~fluent:1f331"`), unique case-insensitively. Ids from before #763 stay, except those 032 renamed (below). |
 | `name`        | `string`         | What is shown, searched and compared (`"Vegan"`). Never contains `~` (since migration 032, #764). |
-| `icon`        | `string \| null` | Icon ref: `lucide:<name>`, `tabler:<name>`, `fluent:<codepoints>`, `svg:<64 hex>` (operator icons only), or `null`. |
-| `svg`         | `Hash \| null`   | Hash/filename of an operator SVG icon (`GET /tags/:id/icon`). `null` = none. Such tags are always listed. |
+| `icon`        | `string \| null` | Icon ref: `lucide:<name>`, `tabler:<name>`, `fluent:<codepoints>`, or `null`. |
+| `svg`         | `null`           | Always `null` (Foodly-FE #969), kept for older apps until #974. |
 | `recipeCount` | `number`         | API only: all recipes with this tag, of all users (global like hashtags, #694). |
 | `ownCount`    | `number`         | API only: the requesting user's own recipes among them.                      |
 
@@ -189,8 +184,10 @@ the `name` (so the frontend can render without fetching the catalog).
 >
 > **Migration 032** (#764): the formerly curated tags (with an operator SVG) became the variants `Name~svg:<hash>`, and
 > legacy ids with a `~` got a `-` instead. Their old ids are kept as **aliases** (`tag_aliases`, DB only): saves map
-> old ids in `tags` and in text tokens to the new id, so `"Portionen"` from an old client stores
-> `"Portionen~svg:<hash>"`.
+> old ids in `tags` and in text tokens to the new id, so `"A~b"` from an old client stores `"A-b"`.
+>
+> **Migration 040** (#969): the operator icons are gone. `Name~svg:<hash>` became `Name` (merged into an existing `Name`),
+> its id stays as an alias.
 
 > **Important:** Because `tagId = name`, renaming a tag changes its id. In the database `recipe_tags` follows
 > (`ON UPDATE CASCADE`, 029), but clients holding the old id only see the new one with the recipe's next sync. If tags
@@ -410,8 +407,8 @@ user and can change without a new `syncVersion` (group membership, shared catego
 
 ### PublicRecipe (Response-only)
 
-What `GET /public/recipes/:token` returns: the recipe content (`name`, `tags`, `source`, `time`, `workMinutes`,
-`overallMinutes`, `sizeNumber`, `sizeText`, `sizeNote`, `notes`, `mainImage`, `images`, `sections`, `nutrition`, `updatedAt`) plus
+What `GET /public/recipes/:token` returns: the recipe content (`name`, `tags`, `source`, `time` (always `null`), `workMinutes`,
+`overallMinutes`, `sizeNumber`, `sizeText`, `sizeNote`, `notes`, `mainImage`, `images`, `sections`, `updatedAt`) plus
 `author: { displayName }`. Each `ingredient` in `sections` is `{ id, name, plural, weightPlural }`, the last two as in the
 catalog's `Ingredient` (`null` when it has none). No recipe id, no user ids, no shares, ratings, comments or personal notes.
 

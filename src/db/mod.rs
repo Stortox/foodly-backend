@@ -43,7 +43,6 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/006_add_access_since.sql"),
     include_str!("migrations/007_invite_codes.sql"),
     include_str!("migrations/008_default_favorites.sql"),
-    include_str!("migrations/009_recipe_nutrition.sql"),
     include_str!("migrations/010_recipe_notes_comments.sql"),
     include_str!("migrations/011_image_uploaders.sql"),
     include_str!("migrations/012_image_sizes.sql"),
@@ -72,6 +71,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/036_shared_categories.sql"),
     include_str!("migrations/037_category_public_links.sql"),
     include_str!("migrations/038_meal_slots.sql"),
+    include_str!("migrations/039_drop_recipe_time_nutrition.sql"),
 ];
 
 /// Initializes the diesel-async connection pool and applies pending migrations.
@@ -108,6 +108,7 @@ pub async fn run_migrations(pool: &DbPool) -> anyhow::Result<()> {
     rewrite_stored_tag_tokens(&mut conn).await?;
     let dry_run = env::var("TAG_MIGRATION_DRY_RUN").is_ok_and(|v| v == "1");
     migrate_legacy_tags(&mut conn, dry_run).await?;
+    remove_svg_tags(&mut conn, dry_run).await?;
     Ok(())
 }
 
@@ -147,7 +148,9 @@ pub async fn canonicalize_tags(conn: &mut AsyncPgConnection) -> anyhow::Result<(
         }
         // Winners first within each group: curated, then the smallest id.
         let tags: Vec<Tag> = diesel::sql_query(
-            "SELECT id, svg IS NOT NULL AS curated FROM tags ORDER BY (svg IS NULL), id",
+            // Through to_jsonb, as 040 drops the column.
+            "SELECT id, to_jsonb(t) ->> 'svg' IS NOT NULL AS curated FROM tags t \
+             ORDER BY curated DESC, id",
         )
         .load(conn)
         .await?;
@@ -345,15 +348,6 @@ fn count_summary(counts: &[(&str, usize)]) -> String {
         .join(", ")
 }
 
-/// `svg` holds the SHA-256 hex digest of the icon file (`storage::hash_bytes`); only such a value
-/// forms the readable ref `svg:<64 hex>`.
-fn is_svg_hash(svg: &str) -> bool {
-    svg.len() == 64
-        && svg
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 /// What a legacy tag (no icon yet) becomes in 032.
 #[derive(Debug, PartialEq, Eq)]
 enum LegacyTarget {
@@ -373,7 +367,7 @@ enum LegacyTarget {
 ///
 /// [`normalize_tag`]: crate::services::validation::normalize_tag
 fn legacy_tag_target(name: &str, svg: Option<&str>) -> LegacyTarget {
-    use crate::services::validation::{is_creatable_icon_ref, normalize_tag};
+    use crate::services::validation::{is_creatable_icon_ref, is_svg_hash, normalize_tag};
     let renamed = normalize_tag(&name.replace('~', "-"));
     if let Some(hash) = svg.filter(|s| is_svg_hash(s)) {
         if renamed.is_empty() {
@@ -422,8 +416,6 @@ pub async fn migrate_legacy_tags(
     conn: &mut AsyncPgConnection,
     dry_run: bool,
 ) -> anyhow::Result<()> {
-    use crate::services::tag_tokens::tag_token_key;
-    use diesel::OptionalExtension;
     use diesel::sql_types::{Nullable, Text};
     use diesel_async::AsyncConnection;
 
@@ -436,12 +428,6 @@ pub async fn migrate_legacy_tags(
         #[diesel(sql_type = Nullable<Text>)]
         svg: Option<String>,
     }
-    #[derive(diesel::QueryableByName)]
-    struct Holder {
-        #[diesel(sql_type = Text)]
-        id: String,
-    }
-
     let log = if dry_run {
         "032_tag_aliases (dry run, rolled back)"
     } else {
@@ -459,7 +445,10 @@ pub async fn migrate_legacy_tags(
                 return Ok(());
             }
             let legacy: Vec<Legacy> = diesel::sql_query(
-                "SELECT id, name, svg FROM tags \
+                // `svg` through to_jsonb, as 040 drops the column.
+                "SELECT id, name, svg FROM ( \
+                     SELECT id, name, icon, to_jsonb(t) ->> 'svg' AS svg FROM tags t \
+                 ) t \
                  WHERE icon IS NULL AND (svg IS NOT NULL OR strpos(name, '~') > 0) ORDER BY id",
             )
             .load(conn)
@@ -486,55 +475,8 @@ pub async fn migrate_legacy_tags(
                     }
                     LegacyTarget::Rename { name, icon } => (name, icon),
                 };
-                let new_id = icon
-                    .as_ref()
-                    .map_or_else(|| name.clone(), |icon| format!("{name}~{icon}"));
-                // An earlier rename may have left the new id as an alias (`A-b` with an SVG became
-                // `A-b~svg:…`, then `A~b` → `A-b`): follow it, so no tag lives under an alias key.
-                let holder: Option<Holder> = diesel::sql_query(
-                    "SELECT new_id AS id FROM tag_aliases WHERE old_id_lower = $1 \
-                     UNION ALL \
-                     (SELECT id FROM tags WHERE lower(id) = lower($2) AND id <> $3 LIMIT 1) \
-                     LIMIT 1",
-                )
-                .bind::<Text, _>(tag_token_key(&new_id))
-                .bind::<Text, _>(&new_id)
-                .bind::<Text, _>(&tag.id)
-                .get_result(conn)
-                .await
-                .optional()?;
-                let target = match holder {
-                    Some(holder) => {
-                        eprintln!("{log}: {:?} merged into {:?}", tag.id, holder.id);
-                        merge_tags(conn, std::slice::from_ref(&tag.id), &holder.id).await?;
-                        holder.id
-                    }
-                    None => {
-                        eprintln!("{log}: {:?} renamed to {new_id:?}", tag.id);
-                        diesel::sql_query(
-                            "UPDATE tags SET id = $2, name = $3, icon = $4 WHERE id = $1",
-                        )
-                        .bind::<Text, _>(&tag.id)
-                        .bind::<Text, _>(&new_id)
-                        .bind::<Text, _>(&name)
-                        .bind::<Nullable<Text>, _>(&icon)
-                        .execute(conn)
-                        .await?;
-                        new_id
-                    }
-                };
+                move_tag(conn, log, &tag.id, &name, icon.as_deref()).await?;
                 renamed += 1;
-                let inserted = diesel::sql_query(
-                    "INSERT INTO tag_aliases (old_id_lower, new_id) VALUES ($1, $2) \
-                     ON CONFLICT (old_id_lower) DO NOTHING",
-                )
-                .bind::<Text, _>(tag_token_key(&tag.id))
-                .bind::<Text, _>(&target)
-                .execute(conn)
-                .await?;
-                if inserted == 0 {
-                    eprintln!("{log}: no alias for {:?}, its key is taken", tag.id);
-                }
             }
             let lookup = load_tag_token_lookup(conn).await?;
             let counts = rewrite_all_tag_tokens(conn, &lookup).await?;
@@ -542,6 +484,143 @@ pub async fn migrate_legacy_tags(
                 "{log}: tags renamed or merged: {renamed}; changed rows: {}",
                 count_summary(&counts)
             );
+            if dry_run {
+                return Err(diesel::result::Error::RollbackTransaction);
+            }
+            Ok(())
+        })
+        .await;
+    match result {
+        Err(diesel::result::Error::RollbackTransaction) if dry_run => Ok(()),
+        other => Ok(other?),
+    }
+}
+
+/// Gives the tag `id` the id built from `name` and `icon`, or merges it into the tag that already
+/// has that id (case-insensitively) or alias; either way `id` becomes an alias of the result.
+async fn move_tag(
+    conn: &mut AsyncPgConnection,
+    log: &str,
+    id: &str,
+    name: &str,
+    icon: Option<&str>,
+) -> diesel::QueryResult<()> {
+    use crate::services::tag_tokens::tag_token_key;
+    use diesel::OptionalExtension;
+    use diesel::sql_types::{Nullable, Text};
+
+    #[derive(diesel::QueryableByName)]
+    struct Holder {
+        #[diesel(sql_type = Text)]
+        id: String,
+    }
+
+    let new_id = icon.map_or_else(|| name.to_string(), |icon| format!("{name}~{icon}"));
+    // An earlier rename may have left the new id as an alias (`A-b` with an SVG became
+    // `A-b~svg:…`, then `A~b` → `A-b`): follow it, so no tag lives under the alias key of another.
+    // The alias may also name this very tag (040 takes `Portionen~svg:…` back to `Portionen`):
+    // merging a tag into itself would delete it.
+    let holder: Option<Holder> = diesel::sql_query(
+        "SELECT new_id AS id FROM tag_aliases WHERE old_id_lower = $1 AND new_id <> $3 \
+         UNION ALL \
+         (SELECT id FROM tags WHERE lower(id) = lower($2) AND id <> $3 LIMIT 1) \
+         LIMIT 1",
+    )
+    .bind::<Text, _>(tag_token_key(&new_id))
+    .bind::<Text, _>(&new_id)
+    .bind::<Text, _>(id)
+    .get_result(conn)
+    .await
+    .optional()?;
+    let target = match holder {
+        Some(holder) => {
+            eprintln!("{log}: {id:?} merged into {:?}", holder.id);
+            merge_tags(conn, &[id.to_string()], &holder.id).await?;
+            holder.id
+        }
+        None => {
+            eprintln!("{log}: {id:?} renamed to {new_id:?}");
+            diesel::sql_query("UPDATE tags SET id = $2, name = $3, icon = $4 WHERE id = $1")
+                .bind::<Text, _>(id)
+                .bind::<Text, _>(&new_id)
+                .bind::<Text, _>(name)
+                .bind::<Nullable<Text>, _>(icon)
+                .execute(conn)
+                .await?;
+            new_id
+        }
+    };
+    let inserted = diesel::sql_query(
+        "INSERT INTO tag_aliases (old_id_lower, new_id) VALUES ($1, $2) \
+         ON CONFLICT (old_id_lower) DO NOTHING",
+    )
+    .bind::<Text, _>(tag_token_key(id))
+    .bind::<Text, _>(&target)
+    .execute(conn)
+    .await?;
+    if inserted == 0 {
+        eprintln!("{log}: no alias for {id:?}, its key is taken");
+    }
+    Ok(())
+}
+
+/// One-off data migration 040 (Foodly-FE #969, claim `040_remove_svg_tags`): the operator icons of
+/// earlier versions are gone. Runs after [`migrate_legacy_tags`], which creates `svg:` variants from
+/// `tags.svg` on a database from before 032.
+///
+/// - Every variant `Name~svg:<hash>` becomes `Name`, or is merged into the tag `Name` if there is
+///   one. Its id stays valid as an alias, and the aliases it had follow it.
+/// - All tag tokens are rewritten as in 032.
+/// - Then the column `tags.svg` is dropped. Everything that runs on each start must therefore cope
+///   without it (see 018, [`canonicalize_tags`], [`migrate_legacy_tags`]).
+///
+/// One transaction. `dry_run` logs and rolls back as in [`migrate_legacy_tags`]; if 032 itself was
+/// only a dry run, the log misses the variants 032 would have created.
+pub async fn remove_svg_tags(conn: &mut AsyncPgConnection, dry_run: bool) -> anyhow::Result<()> {
+    use diesel::sql_types::Text;
+    use diesel_async::AsyncConnection;
+
+    #[derive(diesel::QueryableByName)]
+    struct SvgTag {
+        #[diesel(sql_type = Text)]
+        id: String,
+        #[diesel(sql_type = Text)]
+        name: String,
+    }
+
+    let log = if dry_run {
+        "040_remove_svg_tags (dry run, rolled back)"
+    } else {
+        "040_remove_svg_tags"
+    };
+    let result = conn
+        .transaction::<_, diesel::result::Error, _>(async move |conn| {
+            let claimed = diesel::sql_query(
+                "INSERT INTO data_migrations (name) VALUES ('040_remove_svg_tags') \
+                 ON CONFLICT (name) DO NOTHING",
+            )
+            .execute(conn)
+            .await?;
+            if claimed == 0 {
+                return Ok(());
+            }
+            let tags: Vec<SvgTag> =
+                diesel::sql_query("SELECT id, name FROM tags WHERE icon LIKE 'svg:%' ORDER BY id")
+                    .load(conn)
+                    .await?;
+            for tag in &tags {
+                move_tag(conn, log, &tag.id, &tag.name, None).await?;
+            }
+            let lookup = load_tag_token_lookup(conn).await?;
+            let counts = rewrite_all_tag_tokens(conn, &lookup).await?;
+            eprintln!(
+                "{log}: tags renamed or merged: {}; changed rows: {}",
+                tags.len(),
+                count_summary(&counts)
+            );
+            diesel::sql_query("ALTER TABLE tags DROP COLUMN IF EXISTS svg")
+                .execute(conn)
+                .await?;
             if dry_run {
                 return Err(diesel::result::Error::RollbackTransaction);
             }
@@ -570,7 +649,7 @@ fn rewrite_opt(
     value.map(|v| crate::services::tag_tokens::rewrite_tag_tokens(v, lookup))
 }
 
-/// `recipes.name`, `time_display`, `size_text`, `size_note` and each element of `notes`; one
+/// `recipes.name`, `size_text`, `size_note` and each element of `notes`; one
 /// UPDATE per changed recipe (the row trigger bumps it once).
 async fn rewrite_recipe_row_tokens(
     conn: &mut AsyncPgConnection,
@@ -587,8 +666,6 @@ async fn rewrite_recipe_row_tokens(
         #[diesel(sql_type = Text)]
         name: String,
         #[diesel(sql_type = Nullable<Text>)]
-        time_display: Option<String>,
-        #[diesel(sql_type = Nullable<Text>)]
         size_text: Option<String>,
         #[diesel(sql_type = Nullable<Text>)]
         size_note: Option<String>,
@@ -597,17 +674,16 @@ async fn rewrite_recipe_row_tokens(
     }
 
     let rows: Vec<Row> = diesel::sql_query(
-        "SELECT id, name, time_display, size_text, size_note, notes FROM recipes \
-         WHERE concat_ws(' ', name, time_display, size_text, size_note, \
+        "SELECT id, name, size_text, size_note, notes FROM recipes \
+         WHERE concat_ws(' ', name, size_text, size_note, \
                          array_to_string(notes, ' ')) LIKE '%{%}%' \
          ORDER BY id",
     )
     .load(conn)
     .await?;
-    let mut changed = [0_usize; 5];
+    let mut changed = [0_usize; 4];
     for row in rows {
         let name = rewrite_tag_tokens(&row.name, lookup);
-        let time_display = rewrite_opt(row.time_display.as_deref(), lookup);
         let size_text = rewrite_opt(row.size_text.as_deref(), lookup);
         let size_note = rewrite_opt(row.size_note.as_deref(), lookup);
         let notes: Vec<Option<String>> = row
@@ -617,7 +693,6 @@ async fn rewrite_recipe_row_tokens(
             .collect();
         let diffs = [
             name != row.name,
-            time_display != row.time_display,
             size_text != row.size_text,
             size_note != row.size_note,
             notes != row.notes,
@@ -629,12 +704,11 @@ async fn rewrite_recipe_row_tokens(
             *count += usize::from(diff);
         }
         diesel::sql_query(
-            "UPDATE recipes SET name = $2, time_display = $3, size_text = $4, size_note = $5, \
-             notes = $6 WHERE id = $1",
+            "UPDATE recipes SET name = $2, size_text = $3, size_note = $4, \
+             notes = $5 WHERE id = $1",
         )
         .bind::<BigInt, _>(row.id)
         .bind::<Text, _>(&name)
-        .bind::<Nullable<Text>, _>(&time_display)
         .bind::<Nullable<Text>, _>(&size_text)
         .bind::<Nullable<Text>, _>(&size_note)
         .bind::<Array<Nullable<Text>>, _>(&notes)
@@ -643,7 +717,6 @@ async fn rewrite_recipe_row_tokens(
     }
     for (column, n) in [
         "recipes.name",
-        "recipes.time_display",
         "recipes.size_text",
         "recipes.size_note",
         "recipes.notes",
