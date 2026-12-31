@@ -4,7 +4,7 @@ Release-Ablauf und Versionsschema: Entscheidung 0009 im FE-Repo (`P1umPudding/Fo
 `docs/decisions/0009-releases.md`, dort auch `docs/deployment.md` Abschnitt 6). Die Version steht in `Cargo.toml`
 und wird von `GET /api/v1/health` als `version` geliefert.
 
-## Unveröffentlicht
+## 0.9.0 — 31.12.2026
 
 - Migration 039: Die Freitext-Zeit eines Rezepts wird zur ersten Notiz (`Zeit: …`), danach fallen `recipes.time_display`
   und die gespeicherten Nährwerte (`recipes.nutrition`) weg. Rezepte mit übernommener Zeit bekommen ein neues
@@ -14,6 +14,7 @@ und wird von `GET /api/v1/health` als `version` geliefert.
 - Migration 040: Die alten Betreiber-Symbole sind entfernt. Aus `Name~svg:<hash>` wird `Name`, Rezepte und Texte behalten
   den Tag, die alte ID bleibt als Alias. `GET /tags/:id/icon` gibt es nicht mehr, `svg` ist in den Antworten für ältere
   Apps immer `null`, `GET /tags` listet nur noch Tags auf sichtbaren Rezepten (Foodly-FE #969).
+- Wird ein Profilbild ohne Zeile in `images` ersetzt oder gelöscht, bleibt die alte Datei liegen (Foodly-FE #970).
 - **Zurück auf eine ältere Version geht nur mit einem Backup von vor dem Update.**
 
 ## 0.8.1 — 25.12.2026
